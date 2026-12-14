@@ -7,6 +7,8 @@
 """
 
 import datetime as dt
+import json
+import os
 from zoneinfo import ZoneInfo
 import time
 
@@ -19,6 +21,7 @@ from market_data import (load_us_static, US_POPULAR, close_on, fetch_deribit_cha
                          fetch_us_chain, fetch_us_expiries, is_any_index, is_crypto, is_index, is_us,
                          load_stock,
                          parse_market_quotes, round_strike, second_thursday)
+from strategy_analysis import rank_strategies, scenario_profit
 from models import (
     bs_price, bs_delta,
     binomial_price, binomial_tree, binomial_convergence, binomial_delta,
@@ -483,6 +486,115 @@ def base_layout(fig, x_title, y_title, height=420):
 # ---------------------------------------------------------------
 # 사이드바: 옵션 조건
 # ---------------------------------------------------------------
+def show_market_strategies(stock, chain):
+    spot = float(chain["S0"])
+    ticker = stock["code"]
+    today = dt.datetime.now(ZoneInfo("America/New_York")).date()
+    expiries = [date for date in chain["expiries"] if dt.date.fromisoformat(date) >= today]
+    if not expiries:
+        st.info("남은 만기 목록이 비어 있어요. 가격모형 비교의 ⑤ 탭에서 옵션 시세를 다시 조회하세요.")
+        return
+    expiry = st.selectbox("비교할 만기", expiries, key=f"strategy_expiry_{ticker}")
+    st.caption(f"{ticker} · 조회 기준일 {chain['day']} · 기준 주가 ${spot:,.2f} · 1주당 USD")
+    snapshot = st.session_state.get("us_multi") or {}
+    saved = dict(snapshot.get("data", [])) if snapshot.get("code") == ticker else {}
+    try:
+        quotes = saved[expiry] if expiry in saved and not saved[expiry].empty else cached_us_chain(ticker, expiry)
+    except Exception as error:
+        st.warning(f"선택한 만기의 옵션 시세 조회 실패 · {error}")
+        return
+    if quotes.empty:
+        st.info("선택한 만기에 표시할 옵션 계약이 없습니다.")
+        return
+
+    left, middle, right = st.columns(3)
+    move = left.number_input("만기 주가 변화 가정 (%)", min_value=-100.0, value=5.0, step=1.0)
+    loss_limit = middle.number_input("최대 손실 한도 (USD/주)", min_value=0.01,
+                                    value=max(round(spot * 0.10, 2), 0.01), step=0.5,
+                                    key=f"strategy_loss_{ticker}")
+    min_volume = right.number_input("계약별 최소 거래량", min_value=0, value=0, step=10)
+    target = spot * (1 + move / 100)
+    rows = rank_strategies(quotes, spot, target, min_volume, loss_limit)
+    st.caption(f"만기 주가 가정 ${target:,.2f} · 시나리오 손익 우선, 동률이면 거래량과 호가 폭으로 정렬")
+    if not rows:
+        st.info("호가·거래량·최대 손실 조건을 만족하는 후보가 없습니다.")
+        return
+
+    best = rows[0]
+    if best["scenario"] > 0:
+        st.subheader(f"입력 조건에서 1순위 · {best['name']}")
+    else:
+        st.info("입력한 만기 주가에서 이익이 나는 후보가 없습니다.")
+    st.metric("1순위 후보의 시나리오 손익 (USD/주)", f"${best['scenario']:+,.2f}")
+    st.caption(f"기준 · 최대 손실 ${best['debit']:,.2f}/주, 가장 적게 거래된 계약 {best['volume']:,}계약, "
+               f"두 계약의 호가 폭 합계 ${best['spread_width']:,.2f}/주")
+
+    model = os.getenv("OPENAI_MODEL", "gpt-5-mini")
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        try:
+            api_key = st.secrets.get("OPENAI_API_KEY")
+        except (FileNotFoundError, KeyError):
+            pass
+    if api_key and st.button("AI로 1순위 후보 설명"):
+        import requests
+
+        payload = {"종목": ticker, "만기": expiry, "만기 주가 가정": target,
+                   "손실 한도": loss_limit, "최소 거래량": min_volume, "후보": rows}
+        try:
+            response = requests.post(
+                "https://api.openai.com/v1/responses",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json={"model": model, "store": False, "max_output_tokens": 650,
+                      "instructions": "주어진 계산 결과만으로 1순위 후보의 근거와 차선 후보의 차이를 한국어 세 문장으로 설명하라. "
+                                      "수치를 새로 추정하지 말고 수익 보장·매매 지시를 하지 말라. "
+                                      "시나리오가 모두 손실이면 이를 먼저 말하라.",
+                      "input": json.dumps(payload, ensure_ascii=False)},
+                timeout=25,
+            )
+            response.raise_for_status()
+            explanation = " ".join(
+                part["text"] for item in response.json().get("output", [])
+                for part in item.get("content", []) if part.get("type") == "output_text"
+            )
+            if explanation:
+                st.write(explanation)
+            else:
+                st.info("AI 응답에 설명이 없습니다.")
+        except (requests.RequestException, ValueError, KeyError):
+            st.warning("AI 설명을 가져오지 못했습니다. 아래 손익 비교를 확인하세요.")
+    elif not api_key:
+        st.caption("AI 설명을 켜려면 배포 환경에 OPENAI_API_KEY를 설정하세요.")
+
+    names = [row["name"] for row in rows]
+    selected = st.multiselect("그래프에 비교할 전략", names, default=names[:2],
+                             key=f"strategy_choices_{ticker}_{expiry}_{'_'.join(names)}")
+    st.dataframe(pd.DataFrame([
+        {"전략": row["name"], "구성": " / ".join(
+            f"{'매수' if side > 0 else '매도'} {'콜' if kind == 'call' else '풋'} {strike:g} @ ${(ask if side > 0 else bid):.2f}"
+            for (kind, strike, side), (bid, ask, _) in zip(row["legs"], row["quotes"])),
+         "시나리오 손익": f"${row['scenario']:+,.2f}", "최대 손실액": f"${row['debit']:,.2f}",
+         "최대 이익": f"${row['max_gain']:,.2f}" if row["max_gain"] is not None else "상한 없음",
+         "손익분기점": " / ".join(f"${value:,.2f}" for value in row["break_even"]),
+         "최소 거래량": row["volume"], "호가 폭 합계": f"${row['spread_width']:,.2f}"}
+        for row in rows
+    ]), hide_index=True)
+    chosen = [row for row in rows if row["name"] in selected]
+    if chosen:
+        strikes = [strike for row in chosen for _, strike, _ in row["legs"]]
+        crossings = [point for row in chosen for point in row["break_even"]]
+        bounds = [spot, target, *strikes, *crossings]
+        axis = np.unique(np.r_[np.linspace(max(0.0, min(bounds) - spot * 0.1), max(bounds) + spot * 0.1, 250), strikes])
+        fig = go.Figure()
+        for row in chosen:
+            fig.add_scatter(x=axis, y=scenario_profit(axis, row["legs"], row["debit"]),
+                            mode="lines", name=row["name"])
+        fig.add_hline(y=0, line_dash="dash", line_color="gray")
+        fig.add_vline(x=target, line_dash="dot", annotation_text="만기 주가 가정")
+        st.plotly_chart(base_layout(fig, "만기 주가 (USD)", "만기 순손익 (USD/주)"))
+    st.caption("매수는 매도호가, 매도는 매수호가로 가정합니다. 표시한 손익은 만기 기준이며 수수료·실제 체결 차이·조기배정을 반영하지 않습니다.")
+
+
 def show_strategy():
     st.title("옵션 전략 손익")
     st.caption("콜과 풋을 각각 1계약 매수하고 같은 만기까지 보유하는 시나리오입니다. "
@@ -564,7 +676,18 @@ def show_strategy():
 
 
 if st.sidebar.radio("분석 화면", ["가격모형 비교", "전략 손익"], key="analysis_screen") == "전략 손익":
-    show_strategy()
+    strategy_stock = st.session_state.get("stock") or {}
+    strategy_chain = st.session_state.get("chain") or {}
+    if is_us(strategy_stock.get("market", "")) and strategy_chain.get("kind") == "US":
+        source = st.radio("전략 가격 입력", ["시장 옵션 호가", "직접 입력"], horizontal=True)
+        if source == "시장 옵션 호가":
+            st.title("옵션 전략 손익")
+            show_market_strategies(strategy_stock, strategy_chain)
+        else:
+            show_strategy()
+    else:
+        st.info("시장 호가를 쓰려면 가격모형 비교에서 미국 종목을 고르고 ⑤ 시장가격과 비교에서 옵션 시세를 조회하세요.")
+        show_strategy()
     st.stop()
 
 
