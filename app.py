@@ -21,6 +21,7 @@ from market_data import (load_us_static, US_POPULAR, close_on, fetch_deribit_cha
                          fetch_us_chain, fetch_us_expiries, is_any_index, is_crypto, is_index, is_us,
                          load_stock,
                          parse_market_quotes, round_strike, second_thursday)
+from option_research import show_research
 from strategy_analysis import rank_strategies, scenario_profit
 from models import (
     bs_price, bs_delta,
@@ -486,6 +487,80 @@ def base_layout(fig, x_title, y_title, height=420):
 # ---------------------------------------------------------------
 # 사이드바: 옵션 조건
 # ---------------------------------------------------------------
+
+def render_market_research(stock, chain, rate, yield_rate, hp):
+    """Select a US snapshot using the app's existing market data cache."""
+    if not stock or not is_us(stock.get("market", "")) or not chain or chain.get("kind") != "US":
+        st.info("⑤ 시장가격과 비교 탭에서 미국 주식의 옵션 시세를 먼저 조회하세요.")
+        return
+    sigma = stock.get("sigma")
+    if sigma is None or not np.isfinite(sigma) or sigma <= 0:
+        st.info("이 종목의 역사적 변동성을 계산할 주가 데이터가 필요합니다.")
+        return
+    day = chain["day"]
+    expiries = [date for date in chain["expiries"] if dt.date.fromisoformat(date) > day]
+    if not expiries:
+        st.info("조회 기준일 이후의 만기가 없습니다.")
+        return
+    ticker = stock["code"]
+    saved = st.session_state.get("us_multi") or {}
+    snapshots = dict(saved.get("data", [])) if saved.get("code") == ticker else {}
+    expiry = st.selectbox("비교할 만기", expiries, key=f"research_expiry_{ticker}")
+    selected_right = st.radio("비교할 옵션 종류", ["콜", "풋"], horizontal=True,
+                              key="research_right")
+    years = (dt.date.fromisoformat(expiry) - day).days / 365
+    try:
+        quotes = snapshots.get(expiry)
+        if quotes is None or quotes.empty:
+            quotes = cached_us_chain(ticker, expiry)
+    except Exception:
+        st.warning("해당 만기의 호가를 조회하지 못했습니다.")
+        return
+    title = f"{ticker} · 기준일 {day} · 만기 {expiry}"
+    st.caption(f"역사적 변동성 {sigma:.2%} · 무위험이자율 {rate:.2%} · 배당수익률 {yield_rate:.2%}")
+    show_research(quotes, float(chain["S0"]), years, rate, yield_rate, sigma, hp,
+                  "call" if selected_right == "콜" else "put", title, explain_market_research)
+
+
+def explain_market_research(payload):
+    import requests
+
+    key = os.getenv("OPENAI_API_KEY")
+    if not key:
+        try:
+            key = st.secrets.get("OPENAI_API_KEY")
+        except (FileNotFoundError, KeyError):
+            pass
+    if not key:
+        return "AI 설명을 사용하려면 배포 환경에 OPENAI_API_KEY를 설정하세요."
+    try:
+        response = requests.post(
+            "https://api.openai.com/v1/responses",
+            headers={"Authorization": f"Bearer {key}"},
+            json={
+                "model": os.getenv("OPENAI_MODEL", "gpt-5-mini"),
+                "store": False,
+                "max_output_tokens": 650,
+                "instructions": (
+                    "제공된 계산값만 사용하여 세 모형의 MAE와 호가 범위 포함률을 한국어로 비교하라. "
+                    "MAE가 줄어도 호가 범위 포함률이 낮을 수 있음을 수치로 확인하라. "
+                    "같은 시점의 평가 계약에 한정해 해석하고 원인, 미래 성과, 투자 판단을 단정하지 마라."
+                ),
+                "input": json.dumps(payload, ensure_ascii=False),
+            },
+            timeout=25,
+        )
+        response.raise_for_status()
+        explanation = " ".join(
+            part["text"] for item in response.json().get("output", [])
+            for part in item.get("content", []) if part.get("type") == "output_text"
+        )
+        return explanation or "AI 응답에 설명이 없습니다."
+    except (requests.RequestException, ValueError, KeyError):
+        return "AI 설명을 가져오지 못했습니다. 위의 계산 결과를 확인하세요."
+
+
+
 def show_market_strategies(stock, chain):
     spot = float(chain["S0"])
     ticker = stock["code"]
@@ -890,8 +965,8 @@ if live:
 
     live_ticker()
 
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(["① 가격 비교", "② 수렴 과정", "③ 원리 보기", "④ 그릭 문자", "⑤ 시장가격과 비교",
-                                              "⑥ 3D 그래프"])
+tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs(["① 가격 비교", "② 수렴 과정", "③ 원리 보기", "④ 그릭 문자", "⑤ 시장가격과 비교",
+                                              "⑥ 3D 그래프", "⑦ 실증 비교"])
 
 # ===============================================================
 # ① 가격 비교
@@ -2133,6 +2208,9 @@ with tab6:
         show_m = show_m.rename(columns={"ATM": "ATM IV", "RR25": "25Δ 리스크리버설", "BF25": "25Δ 버터플라이",
                                         "기울기10": "기울기 (10%당)"})
         st.dataframe(show_m, hide_index=True)
+
+with tab7:
+    render_market_research(stock, st.session_state.get("chain"), r, q, HP)
 
 st.divider()
 st.caption("모든 모형은 test_models.py 의 검증 테스트(교재 예제 재현, 풋콜패리티, 수렴, 경제적 상식)를 통과했습니다.")
