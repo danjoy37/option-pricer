@@ -74,6 +74,68 @@ def evaluate_quotes(quotes, spot, years, rate, yield_rate, sigma, hp, right):
     return data, metrics, float(opt_bs.x)
 
 
+def interpret_research(data, metrics, fit_vol, sigma, spot, right):
+    """
+    API 키 없이 계산 결과만으로 만드는 해석 문장 (같은 숫자면 항상 같은 문장 → 직접 검증 가능).
+    data: evaluate_quotes 결과 표, metrics: 모형별 MAE·호가 범위 포함률, fit_vol: 시장 보정 BS 변동성
+    """
+    m = {row["모형"]: row for row in metrics}
+    hist, mbs, hes = (m[label] for label in MODEL_LABELS)
+    test = data.loc[data["구분"] == "평가"]
+    half = float(test["호가 폭"].mean() / 2) if len(test) else float("nan")
+    lines = []
+
+    gap = (fit_vol - sigma) * 100
+    lines.append(
+        f"**변동성 비교** — 역사적 변동성은 {sigma:.1%}, 보정 계약의 중간호가에 "
+        f"맞춘 블랙–숄즈 변동성은 {fit_vol:.1%}입니다. 차이는 {gap:+.1f}%p입니다."
+    )
+
+    for label, before, after in (
+        ("블랙–숄즈 변동성 보정", hist, mbs),
+        ("헤스톤과 시장 보정 블랙–숄즈 비교", mbs, hes),
+    ):
+        old, new = before["MAE (USD)"], after["MAE (USD)"]
+        if abs(old - new) < 0.0005:
+            change = "차이는 0.0005 USD 미만입니다."
+        else:
+            direction = "감소" if new < old else "증가"
+            percent = f" ({abs(new - old) / old:.1%})" if old > 0 else ""
+            change = f"평균 절대 오차가 {abs(new - old):.3f} USD{percent} {direction}했습니다."
+        lines.append(f"**{label}** — 평가 MAE {old:.3f} → {new:.3f} USD. {change}")
+
+    if len(test) >= 4:
+        residual = test[MODEL_LABELS[1]] - test["중간호가"]
+        low, high = residual[test["K"] < spot].mean(), residual[test["K"] > spot].mean()
+        if np.isfinite(low) and np.isfinite(high):
+            lines.append(
+                f"**행사가별 오차** — 시장 보정 블랙–숄즈의 평균 가격 차이(모형 − 시장)는 "
+                f"현재가 아래 행사가에서 {low:+.3f} USD, 위에서 {high:+.3f} USD입니다. "
+                "음수는 모형 가격이 시장 중간호가보다 낮았다는 뜻입니다."
+            )
+
+    best_mae = min(row["MAE (USD)"] for row in metrics)
+    best_coverage = max(row["호가 범위 안 (%)"] for row in metrics)
+    leaders_mae = ", ".join(row["모형"] for row in metrics if row["MAE (USD)"] == best_mae)
+    leaders_coverage = ", ".join(row["모형"] for row in metrics if row["호가 범위 안 (%)"] == best_coverage)
+    lines.append(
+        f"**평가 지표** — 최저 MAE는 {leaders_mae}의 {best_mae:.3f} USD이고, "
+        f"최고 호가 범위 포함률은 {leaders_coverage}의 {best_coverage:.1f}%입니다."
+    )
+    if np.isfinite(half):
+        lines.append(
+            f"**호가 폭** — 평가 계약의 평균 호가 폭은 {2 * half:.3f} USD입니다. "
+            "포함률은 각 계약의 모형 가격이 해당 계약의 매수·매도호가 사이에 든 비율입니다."
+        )
+    right_name = "콜" if right == "call" else "풋"
+    lines.append(
+        f"**평가 범위** — 같은 시점·만기의 {right_name} 중 보정에 쓰지 않은 행사가 "
+        f"{len(test)}개를 평가했습니다. 미국형 계약의 조기행사 가치도 유럽형 모형과의 "
+        "가격 차이에 영향을 줄 수 있습니다."
+    )
+    return lines
+
+
 def show_research(quotes, spot, years, rate, yield_rate, sigma, hp, right, title, explain=None):
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
@@ -132,7 +194,12 @@ def show_research(quotes, spot, years, rate, yield_rate, sigma, hp, right, title
 
     best = min(metrics, key=lambda row: row["MAE (USD)"])
     st.write(f"이 표본의 최저 MAE는 **{best['모형']}**의 **{best['MAE (USD)']:.3f} USD**입니다.")
-    if explain and st.button("AI로 실증 결과 해석", key="explain_market_research"):
+    with st.container(border=True):
+        st.markdown("**결과 해석** (API 키 없이 위 숫자로 자동 작성)")
+        st.markdown("\n".join(f"- {line}" for line in interpret_research(data, metrics, fit_vol, sigma, spot, right)))
+    if explain is None:
+        st.caption("표와 그래프의 계산값을 기준으로 작성한 자동 해설입니다.")
+    elif st.button("AI로 실증 결과 해석", key="explain_market_research"):
         payload = dict(대상=title, 과거변동성=sigma, 보정변동성=fit_vol, 보정계약수=train_count,
                        결과=metrics, 평가행사가=test["K"].tolist(),
                        평균호가폭=float(test["호가 폭"].mean()))

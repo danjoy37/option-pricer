@@ -519,18 +519,25 @@ def render_market_research(stock, chain, rate, yield_rate, hp):
     title = f"{ticker} · 기준일 {day} · 만기 {expiry}"
     st.caption(f"역사적 변동성 {sigma:.2%} · 무위험이자율 {rate:.2%} · 배당수익률 {yield_rate:.2%}")
     show_research(quotes, float(chain["S0"]), years, rate, yield_rate, sigma, hp,
-                  "call" if selected_right == "콜" else "put", title, explain_market_research)
+                  "call" if selected_right == "콜" else "put", title,
+                  explain_market_research if openai_key() else None)
+
+
+def openai_key():
+    """배포 환경의 OpenAI 키 (없으면 빈 문자열). 키가 없으면 AI 버튼을 숨기고 자동 해석만 보여 준다."""
+    key = os.getenv("OPENAI_API_KEY", "")
+    if not key:
+        try:
+            key = st.secrets.get("OPENAI_API_KEY", "")
+        except Exception:  # noqa: BLE001  secrets 파일이 없을 때
+            key = ""
+    return key
 
 
 def explain_market_research(payload):
     import requests
 
-    key = os.getenv("OPENAI_API_KEY")
-    if not key:
-        try:
-            key = st.secrets.get("OPENAI_API_KEY")
-        except (FileNotFoundError, KeyError):
-            pass
+    key = openai_key()
     if not key:
         return "AI 설명을 사용하려면 배포 환경에 OPENAI_API_KEY를 설정하세요."
     try:
