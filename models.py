@@ -548,6 +548,8 @@ def calibrate_heston(S, T, r, q, Ks, prices, options, x0, free=("v0", "xi", "rho
     hi = [bounds[k][1] for k in free]
     z0 = np.clip([x0[k] for k in free], lo, hi)
     res = least_squares(resid, z0, bounds=(lo, hi), max_nfev=max_nfev, x_scale="jac")
+    if not res.success or not np.isfinite(res.fun).all():
+        raise ValueError("헤스톤 보정이 수렴하지 않았습니다.")
     p = unpack(res.x)
     rmse = float(np.sqrt(np.mean(res.fun**2)))
     return p, rmse

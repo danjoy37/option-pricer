@@ -211,7 +211,9 @@ def compute_vol_table(close: pd.Series, periods: int = TRADING_DAYS) -> pd.DataF
     for label, w in windows:
         v = compute_hist_vol(close, w, periods)
         if not math.isnan(v):
-            rows.append({"추정 기간": label, "연 변동성 σ": f"{v * 100:.1f}%"})
+            observations = min(max(close.dropna().size - 1, 0), w)
+            rows.append({"추정 기간": label if observations == w else f"{observations}개 일별 수익률",
+                         "사용 수익률 수": observations, "연 변동성 σ": f"{v * 100:.1f}%", "sigma": v})
     return pd.DataFrame(rows)
 
 
@@ -224,7 +226,7 @@ def compute_dividend_yield(dividends: pd.Series, price: float, asof: dt.date) ->
         idx = idx.tz_localize(None)
     s = pd.Series(dividends.values, index=idx)
     start = pd.Timestamp(asof) - pd.Timedelta(days=365)
-    return float(s[s.index > start].sum() / price)
+    return float(s[(s.index > start) & (s.index <= pd.Timestamp(asof))].sum() / price)
 
 
 def parse_ecos(payload: dict) -> tuple[float, str]:
@@ -436,6 +438,7 @@ def load_stock(code: str, name: str, market: str, ecos_key: str | None = None) -
     out["close"] = close
     out["history_source"] = src
     out["sigma"] = compute_hist_vol(close, TRADING_DAYS) if len(close) else float("nan")
+    out["vol_observations"] = min(max(close.dropna().size - 1, 0), TRADING_DAYS)
     out["vol_table"] = compute_vol_table(close) if len(close) else pd.DataFrame(columns=["추정 기간", "연 변동성 σ"])
 
     # 현재 가격: 한국은 네이버 실시간, 미국은 네이버 해외주식 → Yahoo 순서
@@ -465,7 +468,9 @@ def load_stock(code: str, name: str, market: str, ecos_key: str | None = None) -
         out["warnings"].append(f"지수 배당수익률은 자동으로 받지 않습니다. {out['name']} 배당수익률을 직접 입력하세요.")
     else:
         try:
-            out["q"] = compute_dividend_yield(fetch_dividends(code, market), out["price"], out["asof"])
+            dividends = fetch_dividends(code, market)
+            out["q"] = (compute_dividend_yield(dividends, out["price"], out["asof"])
+                        if dividends is not None and not dividends.empty else None)
             out["q_source"] = "Yahoo Finance 배당 기록"
         except Exception as e:  # noqa: BLE001
             out["q"] = None
@@ -851,6 +856,7 @@ def _load_crypto(out: dict) -> dict:
     close, src = fetch_crypto_history(cur)
     out["close"], out["history_source"] = close, src
     out["sigma"] = compute_hist_vol(close, 365, 365)
+    out["vol_observations"] = min(max(close.dropna().size - 1, 0), 365)
     out["vol_table"] = compute_vol_table(close, 365)
     try:
         out["price"] = fetch_crypto_index(cur)

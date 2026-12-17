@@ -88,7 +88,7 @@ for k_, v_ in DEFAULTS.items():
 
 def sidebar_number(label, key, default, *, min_value=None, max_value=None, step, help=None, format=None):
     """한 계산값을 입력칸과 슬라이더에서 공유한다."""
-    direct = min_value is None or st.session_state["sidebar_input_mode"] == "직접 입력"
+    direct = min_value is None or max_value is None or st.session_state["sidebar_input_mode"] == "직접 입력"
     widget = st.number_input if direct else st.slider
     input_kind = "unbounded" if min_value is None else "number" if direct else "slider"
     widget_key = f"_sidebar_{key}_{input_kind}"
@@ -96,17 +96,13 @@ def sidebar_number(label, key, default, *, min_value=None, max_value=None, step,
 
     def update():
         st.session_state[key] = st.session_state[widget_key]
-        if key in ("q_pct", "r_pct"):
+        if key in ("q_pct", "r_pct", "sigma_pct"):
             st.session_state[f"{key}_manual"] = True
 
     return widget(
         label, min_value=min_value, max_value=max_value, step=step,
         key=widget_key, on_change=update, help=help, format=format,
     )
-
-
-def clamp(x, lo, hi):
-    return min(max(x, lo), hi)
 
 
 def loaded_market():
@@ -160,7 +156,7 @@ def apply_stock(code, name, market):
     st.session_state["K"] = float(atm_strike(float(data["price"]), market))
     st.session_state["chain"] = None
     st.session_state["live"] = False
-    for key in ("q_pct_manual", "r_pct_manual", "us_multi", "chain_applied",
+    for key in ("q_pct_manual", "r_pct_manual", "sigma_pct_manual", "us_multi", "chain_applied",
                 "mkt_price", "mkt_table", "calib_err", "live_quote", "live_price"):
         st.session_state.pop(key, None)
     for key in ("r_pct", "q_pct", "sigma_pct", "T"):
@@ -169,15 +165,15 @@ def apply_stock(code, name, market):
     st.session_state["calib_params"] = None
     st.session_state["calib_msg"] = None
     if data["sigma"] == data["sigma"]:  # NaN 이 아니면
-        st.session_state["sigma_pct"] = round(clamp(data["sigma"] * 100, 5.0, 150.0), 1)
+        st.session_state["sigma_pct"] = float(data["sigma"] * 100)
     if data.get("q") is not None:
-        st.session_state["q_pct"] = round(clamp(data["q"] * 100, 0.0, 10.0), 2)
+        st.session_state["q_pct"] = float(data["q"] * 100)
     if data.get("r") is not None:
-        st.session_state["r_pct"] = round(clamp(data["r"], 0.0, 10.0), 2)
+        st.session_state["r_pct"] = float(data["r"])
 
 
 def clear_stock():
-    for key in ("search_pick", "q_pct_manual", "r_pct_manual", "chain", "us_multi",
+    for key in ("search_pick", "q_pct_manual", "r_pct_manual", "sigma_pct_manual", "chain", "us_multi",
                 "chain_applied", "smile_src", "calib_params", "calib_msg", "calib_err", "mkt_price", "mkt_table"):
         st.session_state.pop(key, None)
     st.session_state["stock"] = None
@@ -232,8 +228,8 @@ def days_to_expiry(sub, ch):
     """만기까지 남은 일수. 코인은 시간 단위까지(만기 UTC 08:00), 나머지는 날짜 차이"""
     if ch["kind"] == "CRYPTO":
         secs = (sub["만기시각"].iloc[0] - dt.datetime.now(dt.timezone.utc)).total_seconds()
-        return max(secs / 86400, 0.05)
-    return max((sub["만기일"].iloc[0] - ch["day"]).days, 1)
+        return secs / 86400
+    return (sub["만기일"].iloc[0] - ch["day"]).days
 
 
 def load_krx_chain():
@@ -305,6 +301,8 @@ def apply_chain(ym, right, include_zero):
     ch, stk = st.session_state["chain"], st.session_state["stock"]
     sub, S0, sday = chain_slice(ch, stk, ym, right)
     sub = sub[sub["종가"] > 0]
+    if ch["kind"] == "US":
+        sub = sub[sub["가격 기준"] == "중간호가"]
     if not include_zero:
         sub = sub[sub["거래량"] > 0]
     if ch["kind"] in ("US", "CRYPTO"):       # 행사가격이 매우 많아서 현재가 ±25% 안만 사용
@@ -314,10 +312,13 @@ def apply_chain(ym, right, include_zero):
         return
     expiry = sub["만기일"].iloc[0]
     days = days_to_expiry(sub, ch)
+    if days <= 0:
+        st.session_state["chain_applied"] = {"error": "양의 잔존기간을 확인할 수 있는 만기를 선택하세요."}
+        return
     atm = sub.iloc[int((sub["K"] - S0).abs().argmin())]
-    st.session_state["live"] = False                    # 옵션은 그날 종가이므로 주가도 그날 종가로 고정
+    st.session_state["live"] = False                    # 옵션 체인 조회 시점의 기초가격을 사용
     st.session_state["S"] = float(S0)
-    st.session_state["T"] = max(round(days / 365, 5), 0.002)
+    st.session_state["T"] = days / 365
     if ch["kind"] == "CRYPTO":                # Deribit 방식: 기초자산 = 만기 선물가격, 금리·배당 0
         st.session_state["r_pct"] = 0.0
         st.session_state["q_pct"] = 0.0
@@ -330,6 +331,8 @@ def apply_chain(ym, right, include_zero):
                                          "right": right, "n": len(sub), "K": float(atm["K"]), "error": None,
                                          "kind": ch["kind"]}
     full, _ = chain_expiry(ch, stk, ym)
+    if ch["kind"] == "US":
+        full = full[full["가격 기준"] == "중간호가"]
     full = full[(full["종가"] > 0) & (full["K"] > S0 * 0.6) & (full["K"] < S0 * 1.4)]
     if not include_zero:
         full = full[full["거래량"] > 0]
@@ -636,7 +639,9 @@ def show_market_strategies(stock, chain):
         st.info("호가·거래량·최대 손실 조건을 만족하는 후보가 없습니다.")
         return
 
-    lower, upper = target * 0.97, target * 1.03
+    range_pct = st.number_input("만기 주가 가정의 평균 범위 (±%)", min_value=0.0,
+                                max_value=100.0, value=3.0, step=0.5)
+    lower, upper = target * (1 - range_pct / 100), target * (1 + range_pct / 100)
     for row in rows:
         row["range_average"] = average_scenario_profit(lower, upper, row["legs"], row["debit"])
 
@@ -646,7 +651,7 @@ def show_market_strategies(stock, chain):
         st.info("입력한 만기 주가에서 이익이 나는 후보가 없습니다.")
     point_col, range_col = st.columns(2)
     point_col.metric("가정 주가의 만기 손익 (USD/주)", f"${best['scenario']:+,.2f}")
-    range_col.metric("가정 주가 ±3% 평균 손익 (USD/주)", f"${best['range_average']:+,.2f}")
+    range_col.metric(f"가정 주가 ±{range_pct:g}% 평균 손익 (USD/주)", f"${best['range_average']:+,.2f}")
     st.caption(f"평균 구간 ${lower:,.2f}~${upper:,.2f} · 구간 안의 가격을 균등하게 가정")
     st.caption(f"기준 · 최대 손실 ${best['debit']:,.2f}/주, 가장 적게 거래된 계약 {best['volume']:,}계약, "
                f"두 계약의 호가 폭 합계 ${best['spread_width']:,.2f}/주")
@@ -663,7 +668,7 @@ def show_market_strategies(stock, chain):
 
         payload = {"종목": ticker, "만기": expiry, "만기 주가 가정": target,
                    "손실 한도": loss_limit, "최소 거래량": min_volume,
-                   "평균 손익 기준": "가정 주가 ±3% 구간 균등 가중", "후보": rows}
+                   "평균 손익 기준": f"가정 주가 ±{range_pct:g}% 구간 균등 가중", "후보": rows}
         try:
             response = requests.post(
                 "https://api.openai.com/v1/responses",
@@ -697,7 +702,7 @@ def show_market_strategies(stock, chain):
             f"{'매수' if side > 0 else '매도'} {'콜' if kind == 'call' else '풋'} {strike:g} @ ${(ask if side > 0 else bid):.2f}"
             for (kind, strike, side), (bid, ask, _) in zip(row["legs"], row["quotes"])),
          "가정 주가 손익 (USD/주)": f"${row['scenario']:+,.2f}",
-         "±3% 평균 손익 (USD/주)": f"${row['range_average']:+,.2f}", "최대 손실액": f"${row['debit']:,.2f}",
+         f"±{range_pct:g}% 평균 손익 (USD/주)": f"${row['range_average']:+,.2f}", "최대 손실액": f"${row['debit']:,.2f}",
          "최대 이익": f"${row['max_gain']:,.2f}" if row["max_gain"] is not None else "상한 없음",
          "손익분기점": " / ".join(f"${value:,.2f}" for value in row["break_even"]),
          "최소 거래량": row["volume"], "호가 폭 합계": f"${row['spread_width']:,.2f}"}
@@ -842,14 +847,38 @@ with st.sidebar:
         S = float(st.session_state.get("live_price") or st.session_state["S"])
         st.metric("현재 주가 S (실시간)", f"{S:,.2f}" if index_loaded() else f"{S:,.0f}")
     else:
-        S = st.number_input("현재 주가 S", min_value=1.0, step=1.0, key="S")
-    K = st.number_input("행사가격 K", min_value=1.0, step=1.0, key="K")
-    T = st.number_input("만기 T (년)", min_value=0.002, max_value=5.0, step=0.05, format="%.3f", key="T",
+        S = st.number_input("현재 주가 S", min_value=0.000001, step=1.0, key="S")
+    K = st.number_input("행사가격 K", min_value=0.000001, step=1.0, key="K")
+    T = st.number_input("만기 T (년)", min_value=0.0, step=0.05, format="%.8f", key="T",
                         help="30일이면 30/365 ≈ 0.082")
     st.caption(f"= 약 {T * 365:.0f}일")
-    r = sidebar_number("무위험이자율 r (%)", "r_pct", 3.0, min_value=0.0, max_value=10.0, step=0.01) / 100
-    sigma = sidebar_number("변동성 σ (%)", "sigma_pct", 20.0, min_value=5.0, max_value=150.0, step=0.1) / 100
-    q = sidebar_number("배당수익률 q (%)", "q_pct", 0.0, min_value=0.0, max_value=10.0, step=0.01) / 100
+    r = sidebar_number("무위험이자율 r (%)", "r_pct", 3.0, step=0.01) / 100
+    sigma = sidebar_number("변동성 σ (%)", "sigma_pct", 20.0, step=0.1) / 100
+    q = sidebar_number("배당수익률 q (%)", "q_pct", 0.0, step=0.01) / 100
+
+    selected_stock = st.session_state.get("stock")
+    applied_contract = st.session_state.get("chain_applied") or {}
+    valid_contract = bool(applied_contract.get("K") is not None and not applied_contract.get("error"))
+    if not valid_contract:
+        st.caption("행사가와 만기는 모형 가정값입니다. ⑤ 탭에서 상장 계약을 적용할 수 있습니다.")
+    missing = []
+    if selected_stock:
+        market_inputs = (("r", "r_pct", "금리"), ("q", "q_pct", "배당수익률"),
+                         ("sigma", "sigma_pct", "변동성"))
+        for source, key, label in market_inputs:
+            value = selected_stock.get(source)
+            if (value is None or not np.isfinite(value)) and not st.session_state.get(f"{key}_manual"):
+                missing.append(label)
+    use_assumptions = False
+    if missing:
+        st.warning("시장 입력 미확인 · " + ", ".join(missing))
+        use_assumptions = st.checkbox("미확인 항목에 표시된 가정값 사용", key=f"allow_input_assumptions_{selected_stock['code']}")
+    if T <= 0 or sigma <= 0:
+        st.warning("만기와 변동성을 양수로 입력하세요.")
+        st.stop()
+    if missing and not use_assumptions:
+        st.info("미확인 항목을 직접 입력하거나 가정값 사용을 선택하면 계산을 시작합니다.")
+        st.stop()
 
     for k_, v_ in {"h_link": True, "h_kappa": 2.0, "h_xi": 0.5, "h_rho": -0.7}.items():
         st.session_state.setdefault(k_, v_)
@@ -877,6 +906,9 @@ with st.sidebar:
     n_paths = sidebar_number("몬테카를로 경로 수", "mc_n_paths", 50_000,
                              min_value=1_000, max_value=500_000, step=1_000)
     antithetic = st.checkbox("대조변수 기법 사용 (Z와 −Z를 짝지어 뽑기)", value=True)
+    if antithetic and n_paths % 2:
+        n_paths -= 1
+        st.caption(f"대조변수는 두 경로가 한 쌍이므로 실제 경로 수는 {n_paths:,}개입니다.")
     seed = int(st.number_input("난수 시드", min_value=0, max_value=9999, value=42, step=1))
 
 option = "call" if option_label == "콜" else "put"
@@ -928,7 +960,7 @@ if stock:
         if q_manual:
             m2.caption("직접 입력")
         elif stock.get("q") is None:
-            m2.caption("기본값 · 사이드바에서 조정")
+            m2.caption("시장 입력 미확인 · 계산에는 가정값 사용")
         else:
             m2.caption(stock.get("q_source") if is_crypto(stock["market"]) else "최근 1년 주당배당금 합계 ÷ 현재가")
 
@@ -938,12 +970,20 @@ if stock:
         elif (st.session_state.get("chain_applied") or {}).get("kind") == "CRYPTO":
             m3.caption("옵션 체인의 선도·지수가격으로 계산")
         elif stock.get("r") is None:
-            m3.caption("기본값 · 사이드바에서 조정")
+            m3.caption("시장 입력 미확인 · 계산에는 가정값 사용")
         else:
             date = stock["r_date"]
             m3.caption(f"{stock.get('r_source', '')} · {date[:4]}-{date[4:6]}-{date[6:]}")
         m4.metric("변동성 σ (추정)", f"{sigma * 100:.1f}%")
-        m4.caption(f"과거 1년 일별 수익률로 추정 · {stock.get('history_source', '')}")
+        if st.session_state.get("sigma_pct_manual"):
+            m4.caption("직접 입력")
+        elif not np.isfinite(stock.get("sigma", np.nan)):
+            m4.caption("시장 입력 미확인 · 계산에는 가정값 사용")
+        else:
+            close = stock["close"].dropna()
+            count = stock.get("vol_observations", min(max(len(close) - 1, 0), 252))
+            dates = f"{close.index[-count-1]:%Y-%m-%d}~{close.index[-1]:%Y-%m-%d}" if count else ""
+            m4.caption(f"{count}개 일별 수익률 기준 연율화 · {dates} · {stock.get('history_source', '')}")
         for warning in stock.get("warnings", []):
             if warning.startswith(("지수 배당수익률", "배당 정보를 못")):
                 if not q_manual:
@@ -967,7 +1007,7 @@ if stock:
         with st.expander("변동성 σ만 '검색'이 안 되는 이유"):
             st.markdown(
                 "주가, 배당, 금리는 시장에서 바로 보이지만 **앞으로의 변동성은 아무도 모릅니다.** "
-                "그래서 과거 주가의 흔들림으로 추정합니다: 일별 로그수익률의 표준편차 × √252.  \n"
+                "그래서 과거 주가의 흔들림으로 추정합니다: 일별 로그수익률의 표준편차에 연간 거래일 수의 제곱근을 곱합니다.  \n"
                 "아래처럼 **어느 기간을 보느냐에 따라 σ가 달라지고, 옵션 가격도 따라 달라집니다.** "
                 "모형이 정확해도 결과는 입력값을 어떻게 정하느냐에 달려 있습니다."
             )
@@ -975,8 +1015,7 @@ if stock:
             if vt.empty:
                 st.info("과거 가격을 받지 못해 기간별 변동성을 보여줄 수 없습니다.")
             prices_by_vol = []
-            for v_txt in vt["연 변동성 σ"]:
-                v_ = float(v_txt.rstrip("%")) / 100
+            for v_ in vt.pop("sigma") if "sigma" in vt else ():
                 prices_by_vol.append(fmt(bs_price(S, K, T, r, v_, q, option)) if not american else "-")
             vt[f"이 σ로 계산한 BS {'콜' if option == 'call' else '풋'} 가격"] = prices_by_vol
             st.dataframe(vt, hide_index=True)
@@ -1124,9 +1163,10 @@ with tab1:
         hc1.metric("헤스톤 공식 (푸리에 적분)", fmt(p_h))
         hc2.metric("헤스톤 몬테카를로 (6만 경로)", fmt(h_mc), delta=f"±{1.96 * h_se:,.{dec}f} (95%)", delta_color="off")
         hc3.metric("블랙-숄즈와의 차이", f"{p_h - p_bs:+,.{dec}f}")
+        inside = abs(p_h - h_mc) <= 1.96 * h_se
         st.caption(
-            "공식과 시뮬레이션이라는 전혀 다른 두 방법이 신뢰구간 안에서 같은 값을 내므로 헤스톤 계산도 검증됩니다. "
-            "블랙-숄즈 몬테카를로에서 '변동성도 함께 시뮬레이션'하도록 한 줄만 바꾸면 되는 것이 몬테카를로의 장점입니다."
+            f"시드 {seed} 기준 헤스톤 공식 가격은 몬테카를로의 약 95% 표본오차 구간 "
+            f"{'안' if inside else '밖'}에 있습니다. 이 구간은 시간 간격에 따른 이산화 오차를 포함하지 않습니다."
         )
 
         st.subheader("변동성 스마일과 스큐: 행사가격별 내재변동성")
@@ -1256,6 +1296,7 @@ with tab2:
 
     st.divider()
     st.subheader("몬테카를로: 시뮬레이션을 많이 할수록")
+    st.caption(f"시드 {seed} · 색 띠는 각 경로 수에서의 약 95% 추정 구간입니다.")
     if american:
         st.info("몬테카를로 수렴 그래프는 유럽형 옵션에서만 보여줍니다. 사이드바에서 '유럽형'을 선택하세요.")
     else:
@@ -1282,10 +1323,11 @@ with tab2:
         m1, m2, m3 = st.columns(3)
         m1.metric("일반 방식 표준오차", f"{se_plain:.4f}")
         m2.metric("대조변수 표준오차", f"{se_anti:.4f}")
-        m3.metric("오차 감소", f"{(1 - se_anti / se_plain) * 100:.0f}%")
+        change = (se_anti / se_plain - 1) * 100 if se_plain > 0 else None
+        m3.metric("일반 방식 대비 표준오차 변화", f"{change:+.0f}%" if change is not None else "비율 계산 불가")
         st.caption(
             "색 띠는 95% 신뢰구간입니다. 경로를 100배 늘리면 오차는 약 1/10로 줄어듭니다 (오차 ∝ 1/√n). "
-            "Z와 −Z를 짝지어 뽑는 대조변수 기법을 쓰면 같은 경로 수로도 오차가 더 작아집니다."
+            "이 시드에서의 감소·증가 여부는 위 표준오차로 확인할 수 있습니다."
         )
 
 # ===============================================================
@@ -1330,7 +1372,8 @@ with tab3:
         st.caption("🔴 빨간 마디 = 기다리는 것보다 지금 행사하는 게 더 이득인 지점 (조기행사)")
 
     st.divider()
-    st.subheader("몬테카를로: 미래를 여러 번 상상해 보기")
+    st.subheader("몬테카를로: 위험중립 모형의 가상 주가 경로")
+    st.caption(f"시드 {seed} · 같은 입력과 시드로 재현할 수 있는 모형 시뮬레이션")
     t_grid, paths = mc_sample_paths(**{k: args[k] for k in ("S", "T", "r", "sigma", "q")}, n_paths=40, seed=seed)
 
     fig = go.Figure()
@@ -1344,14 +1387,14 @@ with tab3:
     ST = end[:, -1]
     itm = (ST > K) if option == "call" else (ST < K)
     fig = go.Figure()
-    fig.add_trace(go.Histogram(x=ST[itm], name="수익 발생 (내가격)", marker_color=COLORS["mc"], nbinsx=80))
-    fig.add_trace(go.Histogram(x=ST[~itm], name="수익 없음 (외가격)", marker_color="#cbd5e1", nbinsx=80))
+    fig.add_trace(go.Histogram(x=ST[itm], name="만기 지급액 양수 (내가격)", marker_color=COLORS["mc"], nbinsx=80))
+    fig.add_trace(go.Histogram(x=ST[~itm], name="만기 지급액 0", marker_color="#cbd5e1", nbinsx=80))
     fig.add_vline(x=K, line_dash="dash", line_color=COLORS["k"])
     fig.update_layout(barmode="overlay", hovermode=False)
     st.plotly_chart(base_layout(fig, "만기 주가 S_T", "빈도", height=320))
     st.caption(
-        f"2만 번 시뮬레이션 중 **{itm.mean() * 100:.1f}%** 에서 옵션이 수익을 냅니다. "
-        "각 시나리오의 수익을 평균 내고 현재가치로 할인한 값이 몬테카를로 가격입니다."
+        f"2만 번 시뮬레이션 중 **{itm.mean() * 100:.1f}%**에서 만기 지급액이 양수였습니다. 프리미엄을 차감하기 전의 가상 모형 비율입니다. "
+        "각 시나리오의 만기 지급액을 평균 내고 현재가치로 할인한 값이 몬테카를로 가격입니다."
     )
 
 # ===============================================================
@@ -1428,14 +1471,13 @@ with tab4:
     lines = []
     d_ = g["delta"]
     ad = abs(d_)
-    money = ("깊은 내가격(행사될 가능성이 매우 높음)" if ad > 0.8 else "내가격 쪽" if ad > 0.6 else
-             "등가격 근처(행사될지 반반)" if ad >= 0.4 else "외가격 쪽" if ad >= 0.2 else "깊은 외가격(행사될 가능성이 낮음)")
+    money = "등가격" if np.isclose(S, K) else ("내가격" if (S > K) == (option == "call") else "외가격")
     lines.append(
         f"**Δ 델타 {d_:+.4f}** — 주가가 {unit_s} 오르면 이 {kind_kr}은 약 {ad:.4f} {'오르고' if d_ > 0 else '내리고'}, "
         f"주가가 1%({fmt(one_pct)}) 오르면 약 {d_ * one_pct:+,.4f} 변합니다. "
         f"옵션 1개는 주식 {ad:.2f}주를 {'산' if d_ > 0 else '판(공매도한)'} 것처럼 움직이므로, "
         f"이 옵션 1개를 판 사람은 주식 {ad:.2f}주를 {'사서' if d_ > 0 else '팔아서'} 헤지합니다. "
-        f"델타 크기로 보면 지금은 **{money}**입니다."
+        f"현재 주가와 행사가를 비교하면 **{money}**입니다."
     )
     gm = g["gamma"]
     near_atm = abs(np.log(S / K)) < 0.5 * sigma * np.sqrt(T)
@@ -1597,14 +1639,16 @@ with tab5:
                 days_c = days_to_expiry(sub, ch)
                 T_c = days_c / 365
                 r_c, q_c = (0.0, 0.0) if ch["kind"] == "CRYPTO" else (r, q)   # 코인: Deribit 방식(선물가격·금리 0)
-                sub["우리 계산 내재변동성"] = [implied_vol(p, S0, k, T_c, r_c, q_c, right) if p > 0 else np.nan
+                sub["우리 계산 내재변동성"] = [implied_vol(p, S0, k, T_c, r_c, q_c, right) if p > 0 and T_c > 0 else np.nan
                                        for k, p in zip(sub["K"], sub["종가"])]
                 src_iv = {"US": "Yahoo 내재변동성", "CRYPTO": "Deribit 내재변동성"}.get(ch["kind"], "KRX 내재변동성")
                 cols = {
                     "행사가격": sub["K"].map(lambda x: f"{x:,.2f}" if (index_loaded() or us_mode) else f"{x:,.0f}"),
-                    {"US": "가격 (중간호가)", "CRYPTO": "가격 (USD)"}.get(ch["kind"], "종가"):
+                    {"US": "관측 가격 (USD)", "CRYPTO": "가격 (USD)"}.get(ch["kind"], "종가"):
                         sub["종가"].map(lambda x: "-" if np.isnan(x) else f"{x:,.2f}"),
                 }
+                if ch["kind"] == "US":
+                    cols["가격 기준"] = sub["가격 기준"]
                 if ch["kind"] == "CRYPTO":
                     cols[f"{stock['code']} 단위"] = [f"{c:.4f} ({b})" for c, b in zip(sub["코인 단위 가격"], sub["가격 기준"])]
                 if ch["kind"] in ("US", "CRYPTO"):
@@ -1634,7 +1678,7 @@ with tab5:
                     + (" 행사가격이 많아서 현재가 ±25% 안만 보여줍니다." if (us_mode or crypto_mode) else "")
                     + (" 코인 옵션은 24시간 거래되고, 만기는 UTC 08:00(한국 오후 5시)입니다." if crypto_mode else "")
                 )
-                st.button("이 만기·권리로 아래 비교에 적용", type="primary", on_click=apply_chain, args=(ym, right, incl0))
+                st.button("이 만기·권리로 아래 비교에 적용", type="primary", on_click=apply_chain, args=(ym, right, incl0), disabled=days_c <= 0)
         ap = st.session_state.get("chain_applied")
         if ap and ap.get("error"):
             st.warning(ap["error"])
@@ -1801,9 +1845,9 @@ with tab5:
         xmode = st.radio("가로축", options=["행사가격 K", "머니니스 K/S"], horizontal=True, key="smile_x")
         xs_ = (lambda k: k) if xmode == "행사가격 K" else (lambda k: np.asarray(k) / S_s)
         fig = go.Figure()
-        has_ba = np.isfinite(valid["매수IV"]).any() and np.isfinite(valid["매도IV"]).any()
-        err = dict(type="data", symmetric=False, array=((valid["매도IV"] - valid["시장IV"]) * 100).clip(lower=0).fillna(0),
-                   arrayminus=((valid["시장IV"] - valid["매수IV"]) * 100).clip(lower=0).fillna(0),
+        has_ba = (valid["매수IV"].notna() & valid["매도IV"].notna()).any()
+        err = dict(type="data", symmetric=False, array=((valid["매도IV"] - valid["시장IV"]) * 100).where(valid["매수IV"].notna() & valid["매도IV"].notna()).clip(lower=0),
+                   arrayminus=((valid["시장IV"] - valid["매수IV"]) * 100).where(valid["매수IV"].notna() & valid["매도IV"].notna()).clip(lower=0),
                    thickness=1, width=3, color="#9ca3af") if has_ba else None
         fig.add_trace(go.Scatter(
             x=xs_(valid["K"]), y=valid["시장IV"] * 100, mode="markers+lines", name="시장 (외가격 옵션)",
@@ -1839,14 +1883,14 @@ with tab5:
                 st.session_state["calib_err"] = f"맞추지 못했습니다: {e}"
                 return
             st.session_state["h_link"] = False
-            st.session_state["h_v0vol"] = float(round(np.sqrt(p_["v0"]) * 100, 1))
-            st.session_state["h_thetavol"] = float(round(np.sqrt(p_["theta"]) * 100, 1))
-            st.session_state["h_xi"] = float(round(min(max(p_["xi"], 0.01), 3.0), 2))
-            st.session_state["h_rho"] = float(round(min(max(p_["rho"], -0.99), 0.99), 2))
+            st.session_state["h_v0vol"] = float(np.sqrt(p_["v0"]) * 100)
+            st.session_state["h_thetavol"] = float(np.sqrt(p_["theta"]) * 100)
+            st.session_state["h_xi"] = float(p_["xi"])
+            st.session_state["h_rho"] = float(p_["rho"])
             st.session_state["calib_err"] = None
             st.session_state["calib_msg"] = (f"시장 스마일에 맞췄습니다: √v₀ = {np.sqrt(p_['v0']) * 100:.1f}%, "
                                              f"ξ = {p_['xi']:.2f}, ρ = {p_['rho']:.2f} (κ = {h_kappa:.1f} 고정, θ = v₀) · "
-                                             f"평균 IV 오차 약 {rm_ * 100:.2f}%p")
+                                             f"보정 표본의 베가 환산 근사 IV RMSE 약 {rm_ * 100:.2f}%p")
             st.session_state["calib_params"] = {**{k_: float(v_) for k_, v_ in p_.items()}, "rmse": float(rm_),
                                                 "n": len(Ks_), "days": T_s * 365}
 
@@ -1932,7 +1976,7 @@ with tab6:
         if fd_N < need_N:
             st.error(f"**FTCS 불안정**: 안정 조건 λ = Δτ·(σ²M² + r) ≤ 1 인데 지금 λ = {g['lam']:.2f} 입니다. "
                      f"시간 칸 수 N을 **{need_N} 이상**으로 늘리거나 BTCS·CN을 쓰세요. "
-                     "아래 곡면이 톱니처럼 튀거나 폭발하는 게 바로 수치적 불안정입니다.")
+                     "불안정한 격자의 곡면은 숨깁니다.")
         else:
             st.success(f"FTCS 안정 조건 만족: λ = {g['lam']:.2f} ≤ 1 (N ≥ {need_N} 필요)")
     else:
@@ -1945,14 +1989,15 @@ with tab6:
     si = si[np.linspace(0, len(si) - 1, min(len(si), 70)).round().astype(int)]
     ti = np.linspace(0, len(tau_) - 1, min(len(tau_), 60)).round().astype(int)
     Z = V_[np.ix_(ti, si)].astype(float)
-    cap = 3 * max(S, K)
-    Z = np.where(np.isfinite(Z), np.clip(Z, -cap, cap), np.nan)
+    if meth == "FTCS" and fd_N < need_N:
+        Z[:] = np.nan
+    Z = np.where(np.isfinite(Z), Z, np.nan)
     fig = go.Figure()
     fig.add_trace(go.Surface(x=Sg_[si], y=tau_[ti] * 365, z=Z, colorscale="Viridis", opacity=0.95,
                              colorbar=dict(title="옵션 가치", len=0.7),
                              hovertemplate="S=%{x:,.2f}<br>남은 일수=%{y:.1f}<br>V=%{z:,.4f}<extra></extra>"))
-    if np.isfinite(g["price"]):
-        fig.add_trace(go.Scatter3d(x=[S], y=[T * 365], z=[g["price"]], mode="markers+text", text=["오늘 가격"],
+    if np.isfinite(g["price"]) and np.isfinite(Z).any():
+        fig.add_trace(go.Scatter3d(x=[S], y=[T * 365], z=[g["price"]], mode="markers+text", text=["현재 조건의 모형 가격"],
                                    marker=dict(size=6, color="#dc2626"), name="현재 S, 오늘"))
     fig.update_layout(height=560, margin=dict(l=0, r=0, t=10, b=0), showlegend=False,
                       scene=dict(xaxis_title="주가 S", yaxis_title="만기까지 남은 일수", zaxis_title="옵션 가치",

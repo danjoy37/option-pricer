@@ -142,6 +142,8 @@ def show_research(quotes, spot, years, rate, yield_rate, sigma, hp, right, title
     import streamlit as st
 
     st.subheader("시장가격 실증 비교")
+    st.caption("기준 주가 ±20%의 유효 행사가 8개 이상 · 매 세 번째 행사가를 평가에 사용 · 보정 최대 15개")
+    st.caption("조회 금리를 사용하는 미국 종목은 3개월 국채 금리를 해당 만기에 공통 적용합니다.")
     st.caption("호가 중간값을 기준으로 비교합니다. 같은 만기의 행사가를 나눠 매 세 번째 계약을 평가에 사용합니다.")
     st.caption("시장 보정에는 동일한 계약을 사용합니다. 헤스톤의 평균회귀 속도는 고정하고 장기 분산은 초기 분산과 같게 둡니다.")
     if quotes is None or quotes.empty:
