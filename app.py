@@ -568,6 +568,16 @@ def explain_market_research(payload):
 
 
 
+def average_scenario_profit(lower, upper, legs, debit):
+    """Average the piecewise-linear payoff under a uniform price assumption."""
+    if lower == upper:
+        return float(scenario_profit(lower, legs, debit))
+    knots = sorted({lower, upper, *(strike for _, strike, _ in legs if lower < strike < upper)})
+    prices = np.asarray(knots)
+    profits = scenario_profit(prices, legs, debit)
+    return float(np.sum(np.diff(prices) * (profits[:-1] + profits[1:]) / 2) / (upper - lower))
+
+
 def show_market_strategies(stock, chain):
     spot = float(chain["S0"])
     ticker = stock["code"]
@@ -602,12 +612,18 @@ def show_market_strategies(stock, chain):
         st.info("호가·거래량·최대 손실 조건을 만족하는 후보가 없습니다.")
         return
 
+    lower, upper = target * 0.97, target * 1.03
+    for row in rows:
+        row["range_average"] = average_scenario_profit(lower, upper, row["legs"], row["debit"])
+
     best = rows[0]
-    if best["scenario"] > 0:
-        st.subheader(f"입력 조건에서 1순위 · {best['name']}")
-    else:
+    st.subheader(f"이 가정에서 손익이 가장 큰 후보 · {best['name']}")
+    if best["scenario"] <= 0:
         st.info("입력한 만기 주가에서 이익이 나는 후보가 없습니다.")
-    st.metric("1순위 후보의 시나리오 손익 (USD/주)", f"${best['scenario']:+,.2f}")
+    point_col, range_col = st.columns(2)
+    point_col.metric("가정 주가의 만기 손익 (USD/주)", f"${best['scenario']:+,.2f}")
+    range_col.metric("가정 주가 ±3% 평균 손익 (USD/주)", f"${best['range_average']:+,.2f}")
+    st.caption(f"평균 구간 ${lower:,.2f}~${upper:,.2f} · 구간 안의 가격을 균등하게 가정")
     st.caption(f"기준 · 최대 손실 ${best['debit']:,.2f}/주, 가장 적게 거래된 계약 {best['volume']:,}계약, "
                f"두 계약의 호가 폭 합계 ${best['spread_width']:,.2f}/주")
 
@@ -618,17 +634,18 @@ def show_market_strategies(stock, chain):
             api_key = st.secrets.get("OPENAI_API_KEY")
         except (FileNotFoundError, KeyError):
             pass
-    if api_key and st.button("AI로 1순위 후보 설명"):
+    if api_key and st.button("AI로 가정 주가의 후보 설명"):
         import requests
 
         payload = {"종목": ticker, "만기": expiry, "만기 주가 가정": target,
-                   "손실 한도": loss_limit, "최소 거래량": min_volume, "후보": rows}
+                   "손실 한도": loss_limit, "최소 거래량": min_volume,
+                   "평균 손익 기준": "가정 주가 ±3% 구간 균등 가중", "후보": rows}
         try:
             response = requests.post(
                 "https://api.openai.com/v1/responses",
                 headers={"Authorization": f"Bearer {api_key}"},
                 json={"model": model, "store": False, "max_output_tokens": 650,
-                      "instructions": "주어진 계산 결과만으로 1순위 후보의 근거와 차선 후보의 차이를 한국어 세 문장으로 설명하라. "
+                      "instructions": "주어진 계산 결과만으로 가정한 만기 주가에서 손익이 가장 큰 후보와 다른 후보의 차이를 한국어 세 문장으로 설명하라. "
                                       "수치를 새로 추정하지 말고 수익 보장·매매 지시를 하지 말라. "
                                       "시나리오가 모두 손실이면 이를 먼저 말하라.",
                       "input": json.dumps(payload, ensure_ascii=False)},
@@ -655,7 +672,8 @@ def show_market_strategies(stock, chain):
         {"전략": row["name"], "구성": " / ".join(
             f"{'매수' if side > 0 else '매도'} {'콜' if kind == 'call' else '풋'} {strike:g} @ ${(ask if side > 0 else bid):.2f}"
             for (kind, strike, side), (bid, ask, _) in zip(row["legs"], row["quotes"])),
-         "시나리오 손익": f"${row['scenario']:+,.2f}", "최대 손실액": f"${row['debit']:,.2f}",
+         "가정 주가 손익 (USD/주)": f"${row['scenario']:+,.2f}",
+         "±3% 평균 손익 (USD/주)": f"${row['range_average']:+,.2f}", "최대 손실액": f"${row['debit']:,.2f}",
          "최대 이익": f"${row['max_gain']:,.2f}" if row["max_gain"] is not None else "상한 없음",
          "손익분기점": " / ".join(f"${value:,.2f}" for value in row["break_even"]),
          "최소 거래량": row["volume"], "호가 폭 합계": f"${row['spread_width']:,.2f}"}
@@ -665,13 +683,15 @@ def show_market_strategies(stock, chain):
     if chosen:
         strikes = [strike for row in chosen for _, strike, _ in row["legs"]]
         crossings = [point for row in chosen for point in row["break_even"]]
-        bounds = [spot, target, *strikes, *crossings]
+        bounds = [spot, lower, upper, *strikes, *crossings]
         axis = np.unique(np.r_[np.linspace(max(0.0, min(bounds) - spot * 0.1), max(bounds) + spot * 0.1, 250), strikes])
         fig = go.Figure()
         for row in chosen:
             fig.add_scatter(x=axis, y=scenario_profit(axis, row["legs"], row["debit"]),
                             mode="lines", name=row["name"])
         fig.add_hline(y=0, line_dash="dash", line_color="gray")
+        if lower < upper:
+            fig.add_vrect(x0=lower, x1=upper, fillcolor="#629dfb", opacity=0.12, line_width=0)
         fig.add_vline(x=target, line_dash="dot", annotation_text="만기 주가 가정")
         st.plotly_chart(base_layout(fig, "만기 주가 (USD)", "만기 순손익 (USD/주)"))
     st.caption("매수는 매도호가, 매도는 매수호가로 가정합니다. 표시한 손익은 만기 기준이며 수수료·실제 체결 차이·조기배정을 반영하지 않습니다.")
@@ -680,15 +700,15 @@ def show_market_strategies(stock, chain):
 def show_strategy():
     st.title("옵션 전략 손익")
     st.caption("콜과 풋을 각각 1계약 매수하고 같은 만기까지 보유하는 시나리오입니다. "
-               "초기 행사가와 프리미엄은 예시이며 모든 금액은 포인트 기준입니다.")
+               "초기 행사가와 프리미엄은 예시이며 가격은 USD, 프리미엄과 손익은 기초주식 1주당 USD입니다.")
 
     left, right = st.columns(2)
-    spot = left.number_input("기준 지수", min_value=0.01, value=351.2, step=0.1)
+    spot = left.number_input("기준 주가 (USD)", min_value=0.01, value=100.0, step=0.1)
     strategy = right.radio("매수 전략", ["스트래들", "스트랭글"], horizontal=True, key="strategy_kind")
     with st.expander("후보 행사가 편집"):
         strike_text = st.text_input(
             "같은 만기의 행사가를 쉼표로 구분해 입력",
-            value="340, 342.5, 345, 347.5, 350, 352.5, 355, 357.5, 360",
+            value="90, 92.5, 95, 97.5, 100, 102.5, 105, 107.5, 110",
         )
 
     try:
@@ -696,7 +716,7 @@ def show_strategy():
         if any(not np.isfinite(strike) or strike <= 0 for strike in strikes):
             raise ValueError
     except ValueError:
-        st.error("행사가는 양수만 입력해 주세요. 예시 347.5, 350, 352.5")
+        st.error("행사가는 양수만 입력해 주세요. 예시 97.5, 100, 102.5")
         return
 
     below = [strike for strike in strikes if strike < spot]
@@ -714,7 +734,7 @@ def show_strategy():
             )
     else:
         if not below or not above:
-            st.info("스트랭글을 구성하려면 후보 목록에 기준 지수보다 낮은 행사가와 높은 행사가가 모두 필요합니다.")
+            st.info("스트랭글을 구성하려면 후보 목록에 기준 주가보다 낮은 행사가와 높은 행사가가 모두 필요합니다.")
             return
         put_strike = left.selectbox("OTM 풋 행사가", below[::-1], format_func=lambda strike: f"{strike:g}")
         call_strike = right.selectbox("OTM 콜 행사가", above, format_func=lambda strike: f"{strike:g}")
@@ -722,11 +742,11 @@ def show_strategy():
     st.write(f"풋 **{put_strike:g}** 매수 · 콜 **{call_strike:g}** 매수")
     put_col, call_col = st.columns(2)
     put_premium = put_col.number_input(
-        "풋 매수 프리미엄", min_value=0.0, value=3.0, step=0.1,
+        "풋 매수 프리미엄 (USD/주)", min_value=0.0, value=3.0, step=0.1,
         key=f"put_premium_{strategy}_{put_strike}",
     )
     call_premium = call_col.number_input(
-        "콜 매수 프리미엄", min_value=0.0, value=4.0, step=0.1,
+        "콜 매수 프리미엄 (USD/주)", min_value=0.0, value=4.0, step=0.1,
         key=f"call_premium_{strategy}_{call_strike}",
     )
 
@@ -734,13 +754,13 @@ def show_strategy():
     lower = put_strike - cost
     upper = call_strike + cost
     cost_col, loss_col, break_col = st.columns(3)
-    cost_col.metric("총 진입 비용", f"{cost:,.2f}p")
-    loss_col.metric("최대 손실액", f"{cost:,.2f}p")
+    cost_col.metric("총 진입 비용", f"${cost:,.2f}/주")
+    loss_col.metric("최대 손실액", f"${cost:,.2f}/주")
     if cost == 0:
         breakeven = f"{put_strike:,.2f}~{call_strike:,.2f}" if put_strike != call_strike else f"{call_strike:,.2f}"
     else:
         breakeven = f"{lower:,.2f} / {upper:,.2f}" if lower >= 0 else f"{upper:,.2f}"
-    break_col.metric("만기 손익분기", breakeven)
+    break_col.metric("만기 손익분기 주가 (USD)", breakeven)
 
     padding = 0.15 * spot
     lo = max(0.0, min(lower, spot) - padding)
@@ -753,7 +773,7 @@ def show_strategy():
         fig.add_vline(x=lower, line_dash="dot")
     if upper != lower:
         fig.add_vline(x=upper, line_dash="dot")
-    st.plotly_chart(base_layout(fig, "만기 지수", "순손익 (p)"), use_container_width=True)
+    st.plotly_chart(base_layout(fig, "만기 주가 (USD)", "순손익 (USD/주)"), use_container_width=True)
     st.caption("순손익은 콜·풋의 만기 지급액 합계에서 매수 프리미엄을 뺀 값입니다. 수수료는 제외합니다.")
 
 
@@ -1474,8 +1494,7 @@ with tab4:
 with tab5:
     st.subheader("옵션 시세 불러오기")
     if not stock:
-        st.info("먼저 사이드바에서 종목이나 지수를 불러오세요. 한국은 **코스피200**·삼성전자 등, 미국은 **AAPL**·**S&P500** 등, "
-                "코인은 **BTC**·**ETH**를 검색하면 됩니다. 그 기초자산의 옵션 시세를 가져옵니다.")
+        st.info("사이드바에서 **AAPL**, **TSLA** 등 미국 종목을 검색하고 **불러와서 채우기**를 누르세요.")
     else:
         us_mode = is_us(stock["market"])
         crypto_mode = is_crypto(stock["market"])
@@ -2220,4 +2239,4 @@ with tab7:
     render_market_research(stock, st.session_state.get("chain"), r, q, HP)
 
 st.divider()
-st.caption("모든 모형은 test_models.py 의 검증 테스트(교재 예제 재현, 풋콜패리티, 수렴, 경제적 상식)를 통과했습니다.")
+st.caption("가격결정 함수의 단위 테스트는 test_models.py에서 확인할 수 있습니다.")
