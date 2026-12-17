@@ -440,17 +440,41 @@ def market_surface_points(ch, stk, r, q):
     return out
 
 
-def market_price_points(ch, stk, r, q, right, with_zero_volume, width=0.3):
+def market_iv_grid(points, moneyness, max_strike_gap=0.05, max_day_gap=45):
+    """Keep missing strips inside each smile and between distant expiries."""
+    days, values = [], []
+    for point in sorted(points, key=lambda item: item["days"]):
+        day = point["days"]
+        if days and day - days[-1] > max_day_gap:
+            days.append((days[-1] + day) / 2)
+            values.append(np.full_like(moneyness, np.nan, dtype=float))
+        strikes, indices = np.unique(point["m"], return_index=True)
+        iv = point["iv"][indices]
+        row = np.interp(moneyness, strikes, iv, left=np.nan, right=np.nan)
+        for left, right in zip(strikes[:-1], strikes[1:]):
+            if right - left > max_strike_gap + 1e-9:
+                row[(moneyness > left + 1e-9) & (moneyness < right - 1e-9)] = np.nan
+        days.append(day)
+        values.append(row)
+    return days, np.asarray(values)
+
+
+
+def market_price_points(ch, stk, r, q, right, with_zero_volume, width=0.3, *, include_last_trade=False):
     """만기별 실제 상장 옵션 가격 (한 권리만): [{"exp", "days", "S0", "T", "r", "q", "K", "price", "vol"}, ...]"""
     out = []
     for e, d, S0, days, rr, qq in chain_expiry_items(ch, stk, r, q):
         sub = d[(d["권리"] == right) & (d["종가"] > 0) & (d["K"] >= S0 * (1 - width)) & (d["K"] <= S0 * (1 + width))]
+        if ch["kind"] == "US" and not include_last_trade:
+            sub = sub[sub["가격 기준"] == "중간호가"]
         if not with_zero_volume and "거래량" in sub:
             sub = sub[sub["거래량"].fillna(0) > 0]
         sub = sub.sort_values("K").drop_duplicates("K")
         if len(sub) >= 2:
             out.append({"exp": str(e), "days": float(days), "S0": float(S0), "T": days / 365, "r": rr, "q": qq,
                         "K": sub["K"].to_numpy(float), "price": sub["종가"].to_numpy(float),
+                        "price_basis": (sub["가격 기준"].to_numpy() if ch["kind"] == "US"
+                                        else np.full(len(sub), "시장 제공 가격")),
                         "vol": sub["거래량"].fillna(0).to_numpy(float) if "거래량" in sub else np.zeros(len(sub))})
     return out
 
@@ -1977,13 +2001,14 @@ with tab6:
                        index=0 if option == "call" else 1)
     pzero = pc3.checkbox("거래량 0인 행사가격도 포함", value=False, key="pg_zero",
                          help="한국 옵션은 거래가 없어도 종가(기준가)가 나옵니다. 실제 체결이 아니라서 기본은 뺍니다.")
+    include_last = st.checkbox("미국 옵션의 마지막 체결가도 포함", key="pg_last") if chain_ok_p and chv_p["kind"] == "US" else False
     p_opt = "call" if pright == "콜" else "put"
     model_key = "BS" if pmodel.startswith("블랙") else "Heston"
     mpts = []
     if chain_ok_p:
-        if chv_p["kind"] == "US" and not chain_expiry_items(chv_p, stock, r, q):
+        if chv_p["kind"] == "US":
             st.button("만기 여러 개 불러오기 (최대 8개, Yahoo Finance)", on_click=load_us_multi, key="pg_us_multi")
-        mpts = market_price_points(chv_p, stock, r, q, p_opt, pzero)
+        mpts = market_price_points(chv_p, stock, r, q, p_opt, pzero, include_last_trade=include_last)
     if len(mpts) >= 2:
         allK = np.unique(np.concatenate([p_["K"] for p_ in mpts]))
         if len(allK) > 45:
@@ -1992,12 +2017,13 @@ with tab6:
         Zp = cached_price_grid(tuple(allK), rows_p, p_opt, model_key, sigma, HP_KEY)
         days_p = [p_["days"] for p_ in mpts]
         # 시장가격 − 이론가
-        mk_k, mk_d, mk_p, mk_th, mk_e = [], [], [], [], []
+        mk_k, mk_d, mk_p, mk_th, mk_e, mk_basis = [], [], [], [], [], []
         for p_ in mpts:
             th = cached_price_grid(tuple(p_["K"]), ((p_["S0"], p_["T"], p_["r"], p_["q"]),), p_opt, model_key, sigma, HP_KEY)[0]
             mk_k += list(p_["K"]); mk_d += [p_["days"]] * len(p_["K"]); mk_p += list(p_["price"]); mk_th += list(th)
             mk_e += [p_["exp"]] * len(p_["K"])
-        mdf_p = pd.DataFrame({"만기": mk_e, "남은 일수": mk_d, "K": mk_k, "시장가격": mk_p, "이론가": mk_th})
+            mk_basis.extend(p_["price_basis"])
+        mdf_p = pd.DataFrame({"만기": mk_e, "남은 일수": mk_d, "K": mk_k, "시장가격": mk_p, "이론가": mk_th, "가격 기준": mk_basis})
         mdf_p["차이"] = mdf_p["시장가격"] - mdf_p["이론가"]
         # 가격 차이를 %로 보면 싼 외가격 옵션(이론가 ≈ 0)에서 수천 %로 튀므로, 내재변동성 차이(%p)로 비교한다
         S0_of = {p_["exp"]: (p_["S0"], p_["T"], p_["r"], p_["q"]) for p_ in mpts}
@@ -2009,26 +2035,27 @@ with tab6:
         mdf_p["시장IV"], mdf_p["모형IV"] = np.array(iv_m, float), np.array(iv_t, float)
         mdf_p["IV차이"] = (mdf_p["시장IV"] - mdf_p["모형IV"]) * 100      # %p
 
-        fig = go.Figure(go.Surface(x=allK, y=days_p, z=Zp, colorscale="Viridis", opacity=0.75,
+        fig = go.Figure(go.Surface(x=allK, y=days_p, z=Zp, colorscale="Viridis", opacity=0.75, name="모형 이론 가격 곡면", showlegend=True,
                                    colorbar=dict(title="이론가", len=0.7),
                                    hovertemplate="K=%{x:,.2f}<br>만기 %{y:.1f}일<br>이론가=%{z:,.4f}<extra></extra>"))
-        above = mdf_p["차이"] >= 0
-        for msk, col, nm in ((above, "#dc2626", "시장가 > 이론가"), (~above, "#2563eb", "시장가 < 이론가")):
-            d_ = mdf_p[msk]
+        for basis, points in mdf_p.groupby("가격 기준", sort=False):
             fig.add_trace(go.Scatter3d(
-                x=d_["K"], y=d_["남은 일수"], z=d_["시장가격"], mode="markers", name=nm,
-                marker=dict(size=4, color=col),
-                customdata=np.stack([d_["이론가"], d_["차이"], d_["IV차이"]], axis=1) if len(d_) else None,
-                hovertemplate="K=%{x:,.2f}<br>%{y:.1f}일<br>시장가=%{z:,.4f}<br>이론가=%{customdata[0]:,.4f}"
+                x=points["K"], y=points["남은 일수"], z=points["시장가격"], mode="markers", name=basis,
+                marker=dict(size=4, color="#f472d0" if basis == "중간호가" else "#fb923c",
+                            symbol="diamond" if basis == "마지막 체결가" else "circle"),
+                customdata=points[["이론가", "차이", "IV차이"]].to_numpy(),
+                hovertemplate="K=%{x:,.2f}<br>%{y:.1f}일<br>시장 관측 가격=%{z:,.4f}<br>이론가=%{customdata[0]:,.4f}"
                               "<br>가격 차이=%{customdata[1]:+,.4f}<br>IV 차이=%{customdata[2]:+.2f}%p<extra></extra>"))
         fig.update_layout(height=560, margin=dict(l=0, r=0, t=10, b=0), showlegend=True,
                           legend=dict(orientation="h", y=0, yanchor="bottom", x=0),
-                          scene=dict(xaxis_title="행사가격 K (실제 상장)", yaxis_title="만기까지 일수 (실제 만기)",
+                          scene=dict(xaxis_title="행사가격 K (이론가 계산 격자)", yaxis_title="만기까지 일수 (실제 만기)",
                                      zaxis_title=f"{pright} 가격", camera=dict(eye=dict(x=1.6, y=-1.6, z=0.9))))
         st.plotly_chart(fig)
         S_ref = float(np.median([p_["S0"] for p_ in mpts]))
-        st.caption(f"실제 만기 {len(mpts)}개 × 상장 행사가격 {len(allK)}개(기준가격 {px(S_ref)}의 ±30%). "
-                   "빨간 점은 시장가가 이론가보다 비싼 옵션, 파란 점은 싼 옵션입니다. 손가락으로 돌려 볼 수 있습니다.")
+        st.caption(f"실제 만기 {len(mpts)}개 · 이론가 격자 행사가 {len(allK)}개. "
+                   "점은 해당 만기에 관측한 계약이고, 면은 모든 격자 조합의 모형 가격입니다.")
+        if include_last:
+            st.caption("마지막 체결가는 중간호가와 관측 시점이 다를 수 있습니다. 열지도와 해설에도 두 가격 기준이 포함됩니다.")
 
         # 한눈에 보기: 어디서 벌어지나 (2D 열지도)
         hm = mdf_p.pivot_table(index="만기", columns="K", values="IV차이", aggfunc="mean")
@@ -2046,8 +2073,8 @@ with tab6:
         fig.update_yaxes(automargin=True, type="category")
         fig.update_xaxes(automargin=True)
         st.plotly_chart(fig)
-        st.caption("한눈에 보기: 칸마다 (시장가격으로 구한 내재변동성) − (모형의 변동성). 빨간 칸은 시장이 모형보다 비싸게, "
-                   "파란 칸은 싸게 거래하는 옵션입니다. 가격 차이를 %로 보면 이론가가 0에 가까운 외가격 옵션에서 수천 %로 튀어서, "
+        st.caption("한눈에 보기: 칸마다 (시장가격으로 구한 내재변동성) − (모형의 변동성). 빨간 칸은 시장 IV가 모형 IV보다 높고, "
+                   "파란 칸은 낮습니다. 가격 차이를 %로 보면 이론가가 0에 가까운 외가격 옵션에서 수천 %로 튀어서, "
                    "실무처럼 변동성 단위로 비교합니다. 빈 칸은 그 만기에 그 행사가격이 없거나 내재변동성을 구할 수 없는 경우입니다.")
 
         # 해석
@@ -2057,25 +2084,19 @@ with tab6:
             left, right_ = dd[dd["K"] < S_ref]["IV차이"].mean(), dd[dd["K"] > S_ref]["IV차이"].mean()
             dmed = dd["남은 일수"].median()
             short_, long_ = dd[dd["남은 일수"] <= dmed]["IV차이"].mean(), dd[dd["남은 일수"] > dmed]["IV차이"].mean()
-            mdl = "σ" if model_key == "BS" else "헤스톤 IV"
-            lines = [f"내재변동성을 구한 {len(dd)}개 옵션에서 시장 IV − {mdl} IV 평균은 **{dd['IV차이'].mean():+.2f}%p**, "
-                     f"절댓값 평균은 **{dd['IV차이'].abs().mean():.2f}%p**입니다. "
-                     + ("시장이 전반적으로 모형보다 비싸게(변동성을 높게) 보고 있습니다." if dd["IV차이"].mean() > 1
-                        else "시장이 전반적으로 모형보다 싸게(변동성을 낮게) 보고 있습니다." if dd["IV차이"].mean() < -1
-                        else "전체 수준은 모형과 비슷합니다."),
-                     f"가장 비싸게 거래: K {hi['K']:,g} · {hi['만기']} (**{hi['IV차이']:+.2f}%p**), "
-                     f"가장 싸게 거래: K {lo['K']:,g} · {lo['만기']} (**{lo['IV차이']:+.2f}%p**)"]
+            mdl = "블랙–숄즈 σ" if model_key == "BS" else "헤스톤 IV"
+            lines = [
+                f"평가 가능한 {len(dd)}개 계약의 시장 IV − {mdl} 평균은 {dd['IV차이'].mean():+.2f}%p, "
+                f"평균 절대 차이는 {dd['IV차이'].abs().mean():.2f}%p입니다.",
+                f"시장 IV − 모형 IV가 가장 큰 계약은 K {hi['K']:,g} · {hi['만기']} ({hi['IV차이']:+.2f}%p), "
+                f"가장 작은 계약은 K {lo['K']:,g} · {lo['만기']} ({lo['IV차이']:+.2f}%p)입니다.",
+            ]
             if np.isfinite(left) and np.isfinite(right_):
-                lines.append(f"기준가격보다 낮은 행사가격 평균 {left:+.2f}%p, 높은 행사가격 평균 {right_:+.2f}%p → "
-                             + ("낮은 행사가격 쪽이 상대적으로 비쌉니다(왼쪽이 높은 **스큐**를 모형이 덜 반영)." if left > right_ + 1
-                                else "높은 행사가격 쪽이 상대적으로 비쌉니다." if right_ > left + 1
-                                else "좌우 차이는 크지 않아 모형이 기울기를 잘 맞춥니다."))
+                lines.append(f"기준가격보다 낮은 행사가의 평균 IV 차이는 {left:+.2f}%p, "
+                             f"높은 행사가에서는 {right_:+.2f}%p입니다.")
             if np.isfinite(short_) and np.isfinite(long_) and dd["남은 일수"].nunique() > 1:
-                lines.append(f"짧은 만기 평균 {short_:+.2f}%p, 긴 만기 평균 {long_:+.2f}%p → "
-                             + ("만기에 따라 시장이 보는 변동성이 다릅니다(**기간구조**)." if abs(short_ - long_) > 1
-                                else "만기에 따른 차이는 크지 않습니다."))
-            lines.append("판 전체가 한 색이면 변동성 **수준**이 시장과 다른 것이고, 행사가격·만기에 따라 색이 갈리면 모형의 **모양**이 "
-                         "시장과 다른 것입니다. 만기가 며칠 안 남은 깊은 외가격 옵션은 가격이 아주 작아 IV가 크게 흔들리니 덜 믿으세요.")
+                lines.append(f"남은 일수 중앙값 기준 짧은 만기의 평균 IV 차이는 {short_:+.2f}%p, "
+                             f"긴 만기는 {long_:+.2f}%p입니다.")
             with st.container(border=True):
                 st.markdown("**그래프 해석**\n" + "\n".join(f"- {x}" for x in lines))
         with st.expander("숫자로 보기"):
@@ -2093,18 +2114,18 @@ with tab6:
                     (" 위 버튼으로 미국 옵션 만기를 여러 개 불러오세요." if chv_p["kind"] == "US" else
                      " '거래량 0인 행사가격도 포함'을 켜 보세요."))
         else:
-            st.caption("⑤ 탭에서 옵션 시세를 불러오면 **실제 상장 행사가격과 실제 만기**로 그립니다. "
-                       "지금은 현재가 주변의 가상 행사가격 × 대표 만기로 모형 곡면만 보여 줍니다.")
-        hK = np.round(np.linspace(S * 0.7, S * 1.3, 25), 6)
-        hdays = [7, 30, 60, 91, 182, 273, 365]
-        Zh = cached_price_grid(tuple(hK), tuple((S, d_ / 365, r, q) for d_ in hdays), p_opt, model_key, sigma, HP_KEY)
-        fig = go.Figure(go.Surface(x=hK, y=hdays, z=Zh, colorscale="Viridis", opacity=0.9,
-                                   colorbar=dict(title="이론가", len=0.7),
-                                   hovertemplate="K=%{x:,.2f}<br>만기 %{y:.0f}일<br>이론가=%{z:,.4f}<extra></extra>"))
-        fig.update_layout(height=520, margin=dict(l=0, r=0, t=10, b=0), showlegend=False,
-                          scene=dict(xaxis_title="행사가격 K (가상)", yaxis_title="만기까지 일수", zaxis_title=f"{pright} 가격",
-                                     camera=dict(eye=dict(x=1.6, y=-1.6, z=0.9))))
-        st.plotly_chart(fig)
+            st.info("⑤ 탭에서 옵션 시세를 조회하고 여러 만기의 호가를 불러오세요.")
+        if st.checkbox("모형 예시 보기 · 가상 행사가와 만기", key="pg_example"):
+            hK = np.round(np.linspace(S * 0.7, S * 1.3, 25), 6)
+            hdays = [7, 30, 60, 91, 182, 273, 365]
+            Zh = cached_price_grid(tuple(hK), tuple((S, d_ / 365, r, q) for d_ in hdays), p_opt, model_key, sigma, HP_KEY)
+            fig = go.Figure(go.Surface(x=hK, y=hdays, z=Zh, colorscale="Viridis", opacity=0.9,
+                                       colorbar=dict(title="이론가", len=0.7),
+                                       hovertemplate="K=%{x:,.2f}<br>만기 %{y:.0f}일<br>이론가=%{z:,.4f}<extra></extra>"))
+            fig.update_layout(height=520, margin=dict(l=0, r=0, t=10, b=0), showlegend=False,
+                              scene=dict(xaxis_title="행사가격 K (가상)", yaxis_title="만기까지 일수", zaxis_title=f"{pright} 가격",
+                                         camera=dict(eye=dict(x=1.6, y=-1.6, z=0.9))))
+            st.plotly_chart(fig)
 
     st.divider()
     st.subheader("내재변동성 곡면: 행사가격 × 만기")
@@ -2128,8 +2149,6 @@ with tab6:
                 export = export.dropna(subset=["bid", "ask"])
                 st.download_button("조회한 호가 CSV 저장", export[list(SNAPSHOT_COLUMNS)].to_csv(index=False),
                                    f"{stock['code']}-option-quotes.csv", "text/csv")
-    src_opts = ["헤스톤 모형"] + (["시장 (불러온 옵션 체인)"] if chain_here else [])
-    surf_src = st.radio("곡면 데이터", options=src_opts, horizontal=True, key="surf_src")
     if not chain_here and upload is None:
         st.caption("미국 종목의 옵션 호가를 조회하거나 저장된 CSV를 올리면 시장 IV 점을 볼 수 있습니다.")
 
@@ -2140,70 +2159,81 @@ with tab6:
             if (st.session_state.get("chain") or {}).get("expiries"):
                 load_us_multi()
 
-        st.button("Yahoo 옵션 호가를 분홍색 점으로 표시", on_click=refresh_surface_quotes)
+        st.button("여러 만기의 Yahoo 옵션 호가 불러오기", on_click=refresh_surface_quotes)
         if chv and chv.get("error"):
             st.warning(f"옵션 만기 조회 실패 · {chv['error']}")
         um = st.session_state.get("us_multi") or {}
         if um.get("code") == stock["code"] and um.get("errors"):
             st.warning("일부 만기 호가 조회 실패 · " + " / ".join(um["errors"][:3]))
     observations = market_surface_points(chv, stock, r, q) if chain_here else []
-    observation_label = "Yahoo 시장 IV (중간호가)"
+    observation_label = ("시장 중간호가에서 역산한 IV" if not chain_here or chv["kind"] == "US"
+                         else "시장 제공 가격에서 역산한 IV")
     if upload is not None:
         try:
             observations, snapshot_label = snapshot_iv_points(upload, r, q)
-            observation_label = "CSV 시장 IV (중간호가)"
+            observation_label = "CSV 중간호가에서 역산한 IV"
             st.caption(f"CSV 스냅샷 · {snapshot_label}")
             if not observations:
                 st.info("CSV에서 계산할 수 있는 양방향 호가가 없습니다.")
         except (ValueError, TypeError, AttributeError) as error:
             st.warning(f"호가 CSV 확인 필요 · {error}")
 
-    pts = []
-    if surf_src.startswith("시장"):
-        pts = observations
-        if not pts:
-            st.info("곡면을 만들 만큼 내재변동성을 구한 만기가 없습니다." +
-                    (" 위 버튼으로 만기 여러 개를 불러오세요." if chv["kind"] == "US" else ""))
-        mny = np.round(np.arange(0.70, 1.3001, 0.025), 3)
-        if pts:
-            days_l = [p_["days"] for p_ in pts]
-            Zs = np.array([[np.interp(m_, p_["m"], p_["iv"], left=np.nan, right=np.nan) for m_ in mny] for p_ in pts])
-    else:
-        days_l = [30, 60, 91, 182, 273, 365, 547, 730]
-        mny = np.round(np.arange(0.70, 1.3001, 0.05), 3)
-        Zs = cached_heston_surface(S, r, q, HP_KEY, tuple(days_l), tuple(mny))
-        for d_, row_ in zip(days_l, Zs):
-            ok_ = np.isfinite(row_)
-            pts.append({"exp": f"{d_}일", "days": d_, "S0": S, "K": mny[ok_] * S, "m": mny[ok_], "iv": row_[ok_],
-                        "T": d_ / 365, "r": r, "q": q})
-    if pts:
-        fig = go.Figure(go.Surface(x=mny, y=days_l, z=Zs * 100, colorscale="RdYlBu_r", opacity=0.9,
-                                   colorbar=dict(title="IV (%)", len=0.7),
-                                   hovertemplate="K/S=%{x:.3f}<br>만기 %{y:.0f}일<br>IV=%{z:.2f}%<extra></extra>"))
-        if observations:
-            fig.add_trace(go.Scatter3d(x=np.concatenate([p_["m"] for p_ in observations]),
-                                       y=np.concatenate([[p_["days"]] * len(p_["m"]) for p_ in observations]),
-                                       z=np.concatenate([p_["iv"] for p_ in observations]) * 100, mode="markers",
-                                       marker=dict(size=4, color="#f472d0"), name=observation_label,
-                                       hovertemplate="K/S=%{x:.3f}<br>%{y:.1f}일<br>IV=%{z:.2f}%<extra></extra>"))
-        fig.update_layout(height=560, margin=dict(l=0, r=0, t=10, b=0), showlegend=False,
-                          scene=dict(xaxis_title="머니니스 K/S", yaxis_title="만기까지 일수", zaxis_title="내재변동성 (%)",
+    pts = sorted(observations, key=lambda point: point["days"])
+    show_heston = st.checkbox("헤스톤 이론 곡면 보기", key="iv_show_heston")
+    day_count = len({point["days"] for point in pts})
+    show_market_surface = day_count >= 2 and st.checkbox("시장 IV 보간면 보기", key="iv_show_interpolated")
+    if not pts:
+        st.info("시장 IV를 표시하려면 여러 만기의 옵션 호가를 불러오거나 호가 CSV를 올리세요.")
+    elif day_count == 1:
+        st.info("관측된 만기가 하나라 시장 IV를 아래의 만기별 2D 그래프로 표시합니다.")
+
+    if day_count >= 2 or show_heston:
+        fig = go.Figure()
+        if show_market_surface:
+            mny = np.linspace(0.70, 1.30, 121)
+            days, values = market_iv_grid(pts, mny)
+            has_surface = any(np.any(valid[:-1] & valid[1:]) for valid in
+                              (np.isfinite(values[:-1]) & np.isfinite(values[1:])))
+            if has_surface:
+                fig.add_trace(go.Surface(x=mny, y=days, z=values * 100, name="시장 IV 보간면",
+                                         showlegend=True, connectgaps=False, opacity=0.60, colorscale="Blues",
+                                         colorbar=dict(title="시장 IV (%)")))
+            else:
+                st.info("행사가와 만기 간격 기준을 만족하는 보간 구간이 없습니다.")
+            st.caption("K/S 간격 0.05 초과 또는 만기 간격 45일 초과 구간은 비워 둡니다.")
+        if show_heston:
+            model_days = [30, 60, 91, 182, 273, 365, 547, 730]
+            model_mny = tuple(np.round(np.arange(0.70, 1.3001, 0.05), 3))
+            model_iv = cached_heston_surface(S, r, q, HP_KEY, tuple(model_days), model_mny)
+            fig.add_trace(go.Surface(x=model_mny, y=model_days, z=model_iv * 100, name="헤스톤 이론 곡면",
+                                     showlegend=True, connectgaps=False, opacity=0.55, colorscale="Viridis",
+                                     showscale=not any(trace.type == "surface" for trace in fig.data), colorbar=dict(title="헤스톤 IV (%)")))
+            st.caption("헤스톤 곡면은 사이드바 파라미터와 예시 만기 격자로 계산합니다.")
+        if day_count >= 2:
+            fig.add_trace(go.Scatter3d(
+                x=np.concatenate([point["m"] for point in pts]),
+                y=np.concatenate([np.full(len(point["m"]), point["days"]) for point in pts]),
+                z=np.concatenate([point["iv"] for point in pts]) * 100,
+                mode="markers", marker=dict(size=4, color="#f472d0"), name=observation_label,
+                hovertemplate="K/S=%{x:.3f}<br>%{y:.1f}일<br>IV=%{z:.2f}%<extra></extra>",
+            ))
+        fig.update_layout(height=560, margin=dict(l=0, r=0, t=35, b=0),
+                          legend=dict(orientation="h", y=1),
+                          scene=dict(xaxis_title="머니니스 K/S", yaxis_title="만기까지 일수",
+                                     zaxis_title="내재변동성 (%)",
                                      camera=dict(eye=dict(x=-1.6, y=-1.6, z=0.8))))
         st.plotly_chart(fig)
-        st.caption("블랙-숄즈가 맞다면 이 곡면은 σ 높이의 **평평한 판**이어야 합니다. 실제로는 행사가격 방향으로 기울고(스큐) "
-                   "휘며(스마일), 만기 방향으로도 높이가 달라집니다(기간구조). "
-                   + ("시장 곡면은 만기별 점을 보간하며, 데이터가 없는 구간은 비워 둡니다."
-                      if surf_src.startswith("시장") else "헤스톤 곡면은 사이드바의 헤스톤 파라미터로 계산합니다."))
 
-        if observations:
-            st.caption("분홍색 점은 양방향 호가의 중간값에서 역산했습니다. 미국 개별주식 옵션에는 유럽형 공식으로 계산한 근사 IV를 표시합니다.")
+    if pts:
+        if upload is not None or (chain_here and chv["kind"] == "US"):
+            st.caption("미국 개별주식 옵션 IV는 유럽형 공식으로 역산한 근사치입니다.")
         st.subheader("스큐 한눈에 보기")
         sk1, sk2 = st.columns(2)
         palette = ["#1e3a8a", "#2563eb", "#0891b2", "#16a34a", "#ca8a04", "#ea580c", "#dc2626", "#9333ea"]
         fig = go.Figure()
         metrics_rows = []
         for j, p_ in enumerate(pts):
-            fig.add_trace(go.Scatter(x=p_["m"], y=p_["iv"] * 100, mode="lines+markers", name=f"{p_['days']:.0f}일",
+            fig.add_trace(go.Scatter(x=p_["m"], y=p_["iv"] * 100, mode="markers", name=f"{p_['days']:.0f}일",
                                      line=dict(color=palette[j % len(palette)], width=2), marker=dict(size=4),
                                      hovertemplate="K/S=%{x:.3f}<br>IV=%{y:.2f}%<extra></extra>"))
             mt = skew_metrics(p_["K"], p_["iv"], p_["S0"], p_["T"], p_["r"], p_["q"])
@@ -2213,7 +2243,7 @@ with tab6:
         fig.update_layout(hovermode="closest", legend=dict(orientation="h", y=1.12))
         with sk1:
             st.plotly_chart(base_layout(fig, "머니니스 K/S", "내재변동성 (%)", height=360))
-            st.caption("만기별 스마일. 만기가 짧을수록 보통 더 가파르게 휩니다.")
+            st.caption("만기별 시장 IV 관측점입니다.")
         mdf = pd.DataFrame(metrics_rows)
         fig = go.Figure()
         fig.add_trace(go.Scatter(x=mdf["남은 일수"], y=mdf["ATM"] * 100, mode="lines+markers", name="ATM IV (%)",
