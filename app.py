@@ -1066,7 +1066,7 @@ if live:
     live_ticker()
 
 tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs(["① 가격 비교", "② 수렴 과정", "③ 원리 보기", "④ 그릭 문자", "⑤ 시장가격과 비교",
-                                              "⑥ 3D 그래프", "⑦ 실증 비교"])
+                                              "⑥ 변동성 비교", "⑦ 실증 비교"])
 
 # ===============================================================
 # ① 가격 비교
@@ -1956,9 +1956,204 @@ with tab5:
                    "3차원 곡면과 만기별 스큐는 ⑥ 탭에서 볼 수 있습니다.")
 
 # ===============================================================
-# ⑥ 3D 그래프
+# ⑥ 변동성 비교
 # ===============================================================
 with tab6:
+    st.subheader("내재변동성 비교")
+    chv = st.session_state.get("chain")
+    chain_here = bool(chv and not chv.get("error") and stock and (
+        (chv.get("kind") == "CRYPTO" and is_crypto(stock["market"])) or
+        (chv.get("kind") == "US" and is_us(stock["market"])) or
+        (chv.get("kind") == "KRX" and not is_us(stock["market"]) and not is_crypto(stock["market"]))))
+    with st.expander("저장해 둔 옵션 호가 CSV 사용"):
+        upload = st.file_uploader("옵션 호가 스냅샷", type=["csv"], key="iv_snapshot")
+        st.caption("필수 열 · " + ", ".join(SNAPSHOT_COLUMNS) + " · 날짜는 YYYY-MM-DD")
+        fetched = st.session_state.get("us_multi") or {}
+        if chain_here and chv["kind"] == "US" and fetched.get("code") == stock["code"] and fetched.get("data"):
+            export = pd.concat([
+                frame[["K", "권리", "매수호가", "매도호가"]].assign(
+                    symbol=stock["code"], as_of=chv["day"].isoformat(), spot=chv["S0"], expiry=expiry)
+                for expiry, frame in fetched["data"] if not frame.empty
+            ], ignore_index=True) if any(not frame.empty for _, frame in fetched["data"]) else pd.DataFrame()
+            if not export.empty:
+                export = export.rename(columns={"K": "strike", "권리": "right", "매수호가": "bid", "매도호가": "ask"})
+                export = export.dropna(subset=["bid", "ask"])
+                st.download_button("조회한 호가 CSV 저장", export[list(SNAPSHOT_COLUMNS)].to_csv(index=False),
+                                   f"{stock['code']}-option-quotes.csv", "text/csv")
+    if not chain_here and upload is None:
+        st.caption("미국 종목의 옵션 호가를 조회하거나 저장된 CSV를 올리면 시장 IV 점을 볼 수 있습니다.")
+
+    if stock and is_us(stock["market"]):
+        def refresh_surface_quotes():
+            if not (st.session_state.get("chain") or {}).get("expiries"):
+                load_krx_chain()
+            if (st.session_state.get("chain") or {}).get("expiries"):
+                load_us_multi()
+
+        st.button("여러 만기의 Yahoo 옵션 호가 불러오기", on_click=refresh_surface_quotes)
+        if chv and chv.get("error"):
+            st.warning(f"옵션 만기 조회 실패 · {chv['error']}")
+        um = st.session_state.get("us_multi") or {}
+        if um.get("code") == stock["code"] and um.get("errors"):
+            st.warning("일부 만기 호가 조회 실패 · " + " / ".join(um["errors"][:3]))
+    observations = market_surface_points(chv, stock, r, q) if chain_here else []
+    observation_label = ("시장 중간호가에서 역산한 IV" if not chain_here or chv["kind"] == "US"
+                         else "시장 제공 가격에서 역산한 IV")
+    if upload is not None:
+        try:
+            observations, snapshot_label = snapshot_iv_points(upload, r, q)
+            observation_label = "CSV 중간호가에서 역산한 IV"
+            st.caption(f"CSV 스냅샷 · {snapshot_label}")
+            if not observations:
+                st.info("CSV에서 계산할 수 있는 양방향 호가가 없습니다.")
+        except (ValueError, TypeError, AttributeError) as error:
+            st.warning(f"호가 CSV 확인 필요 · {error}")
+
+    pts = sorted(observations, key=lambda point: point["days"])
+    if not pts:
+        st.info("옵션 호가를 불러오거나 호가 CSV를 올리면 만기별 시장 IV를 비교할 수 있습니다.")
+    if pts:
+        st.subheader("① 같은 만기의 시장 IV와 모형 비교")
+        selected_index = st.selectbox(
+            "비교할 만기", range(len(pts)),
+            format_func=lambda i: f"{pts[i]['exp']} · 잔존 {pts[i]['days']:.1f}일",
+            key="iv_slice_expiry",
+        )
+        selected = pts[selected_index]
+        ratios = np.asarray(selected["m"], dtype=float)
+        market_iv = np.asarray(selected["iv"], dtype=float) * 100
+        heston_iv = cached_heston_surface(
+            selected["S0"], selected["r"], selected["q"], HP_KEY,
+            (selected["days"],), tuple(ratios),
+        )[0] * 100
+        differences = market_iv - heston_iv
+        valid = np.isfinite(differences)
+        matched = int(valid.sum())
+        if matched:
+            st.metric("평균 절대 IV 차이", f"{np.abs(differences[valid]).mean():.2f}%p")
+            st.caption(f"같은 행사가에서 비교한 {matched}개 계약 / 시장 IV 점 {len(ratios)}개")
+        else:
+            st.info("선택한 만기에서 비교 가능한 헤스톤 IV를 구하지 못했습니다.")
+
+        axis_kind = st.radio("가로축", ["현재가 대비 행사가 (%)", "행사가격 K"], horizontal=True,
+                             key="iv_slice_axis")
+        as_percentage = axis_kind == "현재가 대비 행사가 (%)"
+        x = ratios * 100 if as_percentage else selected["K"]
+        reference = 100 if as_percentage else selected["S0"]
+        low, high = min(min(x), reference), max(max(x), reference)
+        padding = max((high - low) * 0.05, abs(reference) * 0.005)
+        axis_range = [low - padding, high + padding]
+        smile = go.Figure()
+        smile.add_scatter(x=x, y=market_iv, mode="markers", name=observation_label,
+                          marker=dict(size=8, color="#f472b6"),
+                          hovertemplate="행사가 %{x:.2f}<br>시장 IV %{y:.2f}%<extra></extra>")
+        smile.add_scatter(x=x, y=heston_iv, mode="lines+markers", name="헤스톤 모형 IV",
+                          marker=dict(size=5), line=dict(color="#60a5fa", width=2),
+                          hovertemplate="행사가 %{x:.2f}<br>헤스톤 IV %{y:.2f}%<extra></extra>")
+        smile.add_vline(x=reference, line_dash="dot", annotation_text="기준가격")
+        smile.update_xaxes(range=axis_range, nticks=7)
+        smile.update_layout(legend=dict(orientation="h", y=1.16))
+        st.plotly_chart(base_layout(smile, axis_kind, "내재변동성 (%)", height=430))
+
+        if matched:
+            st.subheader("② 같은 행사가에서 얼마나 다른가")
+            error_plot = go.Figure(go.Scatter(
+                x=np.asarray(x)[valid], y=differences[valid], mode="markers",
+                marker=dict(size=8, color=np.where(differences[valid] >= 0, "#f472b6", "#60a5fa")),
+                hovertemplate="행사가 %{x:.2f}<br>시장 − 헤스톤 %{y:+.2f}%p<extra></extra>",
+            ))
+            error_plot.add_hline(y=0, line_dash="dash", annotation_text="차이 없음")
+            error_plot.add_vline(x=reference, line_dash="dot")
+            error_plot.update_xaxes(range=axis_range, nticks=7)
+            st.plotly_chart(base_layout(error_plot, axis_kind, "시장 IV − 헤스톤 IV (%p)", height=300))
+            st.caption("0 위는 시장 IV가 더 높은 계약, 0 아래는 헤스톤 IV가 더 높은 계약입니다.")
+
+    if pts:
+        if upload is not None or (chain_here and chv["kind"] == "US"):
+            st.caption("미국 개별주식 옵션 IV는 유럽형 공식으로 역산한 근사치입니다.")
+        st.subheader("③ 만기별 시장 IV 비교")
+        sk1, sk2 = st.columns(2)
+        palette = ["#1e3a8a", "#2563eb", "#0891b2", "#16a34a", "#ca8a04", "#ea580c", "#dc2626", "#9333ea"]
+        fig = go.Figure()
+        metrics_rows = []
+        for j, p_ in enumerate(pts):
+            fig.add_trace(go.Scatter(x=p_["m"], y=p_["iv"] * 100, mode="markers", name=f"{p_['days']:.0f}일",
+                                     line=dict(color=palette[j % len(palette)], width=2), marker=dict(size=4),
+                                     hovertemplate="K/S=%{x:.3f}<br>IV=%{y:.2f}%<extra></extra>"))
+            mt = skew_metrics(p_["K"], p_["iv"], p_["S0"], p_["T"], p_["r"], p_["q"])
+            metrics_rows.append({"만기": p_["exp"], "남은 일수": p_["days"], "ATM": mt["atm"], "RR25": mt["rr25"],
+                                 "BF25": mt["bf25"], "기울기10": mt["slope10"], "점 수": len(p_["m"])})
+        fig.add_vline(x=1.0, line_dash="dot", line_color=COLORS["k"])
+        fig.update_layout(hovermode="closest", legend=dict(orientation="h", y=1.12))
+        with sk1:
+            st.plotly_chart(base_layout(fig, "머니니스 K/S", "내재변동성 (%)", height=360))
+            st.caption("만기별 시장 IV 관측점입니다.")
+        mdf = pd.DataFrame(metrics_rows)
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=mdf["남은 일수"], y=mdf["ATM"] * 100, mode="lines+markers", name="ATM IV (%)",
+                                 line=dict(color=COLORS["bs"], width=2)))
+        fig.add_trace(go.Scatter(x=mdf["남은 일수"], y=mdf["RR25"] * 100, mode="lines+markers", name="25Δ 리스크리버설 (%p)",
+                                 line=dict(color=COLORS["anti"], width=2, dash="dash"), yaxis="y2"))
+        fig.update_layout(yaxis2=dict(title="리스크리버설 (%p)", overlaying="y", side="right", showgrid=False),
+                          hovermode="x unified")
+        with sk2:
+            st.plotly_chart(base_layout(fig, "만기까지 일수", "ATM 내재변동성 (%)", height=360))
+            st.caption("만기별 ATM 변동성(기간구조)과 스큐 크기. 리스크리버설이 음수일수록 하락에 대비하는 풋이 비싼 것입니다.")
+        show_m = mdf.copy()
+        show_m["남은 일수"] = show_m["남은 일수"].map(lambda x: f"{x:.1f}")
+        for c_ in ["ATM"]:
+            show_m[c_] = show_m[c_].map(lambda x: "-" if not np.isfinite(x) else f"{x * 100:.2f}%")
+        for c_ in ["RR25", "BF25", "기울기10"]:
+            show_m[c_] = show_m[c_].map(lambda x: "-" if not np.isfinite(x) else f"{x * 100:+.2f}%p")
+        show_m = show_m.rename(columns={"ATM": "ATM IV", "RR25": "25Δ 리스크리버설", "BF25": "25Δ 버터플라이",
+                                        "기울기10": "기울기 (10%당)"})
+        st.dataframe(show_m, hide_index=True)
+
+    if st.checkbox("3D 내재변동성 그래프 보기", key="iv_show_3d"):
+        show_heston = st.checkbox("헤스톤 이론 곡면 보기", key="iv_show_heston")
+        day_count = len({point["days"] for point in pts})
+        show_market_surface = day_count >= 2 and st.checkbox("시장 IV 보간면 보기", key="iv_show_interpolated")
+        if not pts:
+            st.info("여러 만기의 시장 IV를 표시하려면 옵션 호가를 불러오거나 호가 CSV를 올리세요.")
+
+        if day_count >= 2 or show_heston:
+            fig = go.Figure()
+            if show_market_surface:
+                mny = np.linspace(0.70, 1.30, 121)
+                days, values = market_iv_grid(pts, mny)
+                has_surface = any(np.any(valid[:-1] & valid[1:]) for valid in
+                                  (np.isfinite(values[:-1]) & np.isfinite(values[1:])))
+                if has_surface:
+                    fig.add_trace(go.Surface(x=mny, y=days, z=values * 100, name="시장 IV 보간면",
+                                             showlegend=True, connectgaps=False, opacity=0.60, colorscale="Blues",
+                                             colorbar=dict(title="시장 IV (%)")))
+                else:
+                    st.info("행사가와 만기 간격 기준을 만족하는 보간 구간이 없습니다.")
+                st.caption("K/S 간격 0.05 초과 또는 만기 간격 45일 초과 구간은 비워 둡니다.")
+            if show_heston:
+                model_days = [30, 60, 91, 182, 273, 365, 547, 730]
+                model_mny = tuple(np.round(np.arange(0.70, 1.3001, 0.05), 3))
+                model_iv = cached_heston_surface(S, r, q, HP_KEY, tuple(model_days), model_mny)
+                fig.add_trace(go.Surface(x=model_mny, y=model_days, z=model_iv * 100, name="헤스톤 이론 곡면",
+                                         showlegend=True, connectgaps=False, opacity=0.55, colorscale="Viridis",
+                                         showscale=not any(trace.type == "surface" for trace in fig.data), colorbar=dict(title="헤스톤 IV (%)")))
+                st.caption("헤스톤 곡면은 사이드바 파라미터와 예시 만기 격자로 계산합니다.")
+            if day_count >= 2:
+                fig.add_trace(go.Scatter3d(
+                    x=np.concatenate([point["m"] for point in pts]),
+                    y=np.concatenate([np.full(len(point["m"]), point["days"]) for point in pts]),
+                    z=np.concatenate([point["iv"] for point in pts]) * 100,
+                    mode="markers", marker=dict(size=4, color="#f472d0"), name=observation_label,
+                    hovertemplate="K/S=%{x:.3f}<br>%{y:.1f}일<br>IV=%{z:.2f}%<extra></extra>",
+                ))
+            fig.update_layout(height=560, margin=dict(l=0, r=0, t=35, b=0),
+                              legend=dict(orientation="h", y=1),
+                              scene=dict(xaxis_title="머니니스 K/S", yaxis_title="만기까지 일수",
+                                         zaxis_title="내재변동성 (%)",
+                                         camera=dict(eye=dict(x=-1.6, y=-1.6, z=0.8))))
+            st.plotly_chart(fig)
+
+    st.divider()
     st.subheader("유한차분법으로 푼 옵션 가격 곡면")
     st.markdown(
         "블랙-숄즈 공식을 쓰지 않고, 옵션 가격이 따르는 **편미분방정식**을 주가 × 시간 격자 위에서 직접 풉니다.  \n"
@@ -2183,142 +2378,6 @@ with tab6:
             st.plotly_chart(fig)
 
     st.divider()
-    st.subheader("내재변동성 곡면: 행사가격 × 만기")
-    chv = st.session_state.get("chain")
-    chain_here = bool(chv and not chv.get("error") and stock and (
-        (chv.get("kind") == "CRYPTO" and is_crypto(stock["market"])) or
-        (chv.get("kind") == "US" and is_us(stock["market"])) or
-        (chv.get("kind") == "KRX" and not is_us(stock["market"]) and not is_crypto(stock["market"]))))
-    with st.expander("저장해 둔 옵션 호가 CSV 사용"):
-        upload = st.file_uploader("옵션 호가 스냅샷", type=["csv"], key="iv_snapshot")
-        st.caption("필수 열 · " + ", ".join(SNAPSHOT_COLUMNS) + " · 날짜는 YYYY-MM-DD")
-        fetched = st.session_state.get("us_multi") or {}
-        if chain_here and chv["kind"] == "US" and fetched.get("code") == stock["code"] and fetched.get("data"):
-            export = pd.concat([
-                frame[["K", "권리", "매수호가", "매도호가"]].assign(
-                    symbol=stock["code"], as_of=chv["day"].isoformat(), spot=chv["S0"], expiry=expiry)
-                for expiry, frame in fetched["data"] if not frame.empty
-            ], ignore_index=True) if any(not frame.empty for _, frame in fetched["data"]) else pd.DataFrame()
-            if not export.empty:
-                export = export.rename(columns={"K": "strike", "권리": "right", "매수호가": "bid", "매도호가": "ask"})
-                export = export.dropna(subset=["bid", "ask"])
-                st.download_button("조회한 호가 CSV 저장", export[list(SNAPSHOT_COLUMNS)].to_csv(index=False),
-                                   f"{stock['code']}-option-quotes.csv", "text/csv")
-    if not chain_here and upload is None:
-        st.caption("미국 종목의 옵션 호가를 조회하거나 저장된 CSV를 올리면 시장 IV 점을 볼 수 있습니다.")
-
-    if stock and is_us(stock["market"]):
-        def refresh_surface_quotes():
-            if not (st.session_state.get("chain") or {}).get("expiries"):
-                load_krx_chain()
-            if (st.session_state.get("chain") or {}).get("expiries"):
-                load_us_multi()
-
-        st.button("여러 만기의 Yahoo 옵션 호가 불러오기", on_click=refresh_surface_quotes)
-        if chv and chv.get("error"):
-            st.warning(f"옵션 만기 조회 실패 · {chv['error']}")
-        um = st.session_state.get("us_multi") or {}
-        if um.get("code") == stock["code"] and um.get("errors"):
-            st.warning("일부 만기 호가 조회 실패 · " + " / ".join(um["errors"][:3]))
-    observations = market_surface_points(chv, stock, r, q) if chain_here else []
-    observation_label = ("시장 중간호가에서 역산한 IV" if not chain_here or chv["kind"] == "US"
-                         else "시장 제공 가격에서 역산한 IV")
-    if upload is not None:
-        try:
-            observations, snapshot_label = snapshot_iv_points(upload, r, q)
-            observation_label = "CSV 중간호가에서 역산한 IV"
-            st.caption(f"CSV 스냅샷 · {snapshot_label}")
-            if not observations:
-                st.info("CSV에서 계산할 수 있는 양방향 호가가 없습니다.")
-        except (ValueError, TypeError, AttributeError) as error:
-            st.warning(f"호가 CSV 확인 필요 · {error}")
-
-    pts = sorted(observations, key=lambda point: point["days"])
-    show_heston = st.checkbox("헤스톤 이론 곡면 보기", key="iv_show_heston")
-    day_count = len({point["days"] for point in pts})
-    show_market_surface = day_count >= 2 and st.checkbox("시장 IV 보간면 보기", key="iv_show_interpolated")
-    if not pts:
-        st.info("시장 IV를 표시하려면 여러 만기의 옵션 호가를 불러오거나 호가 CSV를 올리세요.")
-    elif day_count == 1:
-        st.info("관측된 만기가 하나라 시장 IV를 아래의 만기별 2D 그래프로 표시합니다.")
-
-    if day_count >= 2 or show_heston:
-        fig = go.Figure()
-        if show_market_surface:
-            mny = np.linspace(0.70, 1.30, 121)
-            days, values = market_iv_grid(pts, mny)
-            has_surface = any(np.any(valid[:-1] & valid[1:]) for valid in
-                              (np.isfinite(values[:-1]) & np.isfinite(values[1:])))
-            if has_surface:
-                fig.add_trace(go.Surface(x=mny, y=days, z=values * 100, name="시장 IV 보간면",
-                                         showlegend=True, connectgaps=False, opacity=0.60, colorscale="Blues",
-                                         colorbar=dict(title="시장 IV (%)")))
-            else:
-                st.info("행사가와 만기 간격 기준을 만족하는 보간 구간이 없습니다.")
-            st.caption("K/S 간격 0.05 초과 또는 만기 간격 45일 초과 구간은 비워 둡니다.")
-        if show_heston:
-            model_days = [30, 60, 91, 182, 273, 365, 547, 730]
-            model_mny = tuple(np.round(np.arange(0.70, 1.3001, 0.05), 3))
-            model_iv = cached_heston_surface(S, r, q, HP_KEY, tuple(model_days), model_mny)
-            fig.add_trace(go.Surface(x=model_mny, y=model_days, z=model_iv * 100, name="헤스톤 이론 곡면",
-                                     showlegend=True, connectgaps=False, opacity=0.55, colorscale="Viridis",
-                                     showscale=not any(trace.type == "surface" for trace in fig.data), colorbar=dict(title="헤스톤 IV (%)")))
-            st.caption("헤스톤 곡면은 사이드바 파라미터와 예시 만기 격자로 계산합니다.")
-        if day_count >= 2:
-            fig.add_trace(go.Scatter3d(
-                x=np.concatenate([point["m"] for point in pts]),
-                y=np.concatenate([np.full(len(point["m"]), point["days"]) for point in pts]),
-                z=np.concatenate([point["iv"] for point in pts]) * 100,
-                mode="markers", marker=dict(size=4, color="#f472d0"), name=observation_label,
-                hovertemplate="K/S=%{x:.3f}<br>%{y:.1f}일<br>IV=%{z:.2f}%<extra></extra>",
-            ))
-        fig.update_layout(height=560, margin=dict(l=0, r=0, t=35, b=0),
-                          legend=dict(orientation="h", y=1),
-                          scene=dict(xaxis_title="머니니스 K/S", yaxis_title="만기까지 일수",
-                                     zaxis_title="내재변동성 (%)",
-                                     camera=dict(eye=dict(x=-1.6, y=-1.6, z=0.8))))
-        st.plotly_chart(fig)
-
-    if pts:
-        if upload is not None or (chain_here and chv["kind"] == "US"):
-            st.caption("미국 개별주식 옵션 IV는 유럽형 공식으로 역산한 근사치입니다.")
-        st.subheader("스큐 한눈에 보기")
-        sk1, sk2 = st.columns(2)
-        palette = ["#1e3a8a", "#2563eb", "#0891b2", "#16a34a", "#ca8a04", "#ea580c", "#dc2626", "#9333ea"]
-        fig = go.Figure()
-        metrics_rows = []
-        for j, p_ in enumerate(pts):
-            fig.add_trace(go.Scatter(x=p_["m"], y=p_["iv"] * 100, mode="markers", name=f"{p_['days']:.0f}일",
-                                     line=dict(color=palette[j % len(palette)], width=2), marker=dict(size=4),
-                                     hovertemplate="K/S=%{x:.3f}<br>IV=%{y:.2f}%<extra></extra>"))
-            mt = skew_metrics(p_["K"], p_["iv"], p_["S0"], p_["T"], p_["r"], p_["q"])
-            metrics_rows.append({"만기": p_["exp"], "남은 일수": p_["days"], "ATM": mt["atm"], "RR25": mt["rr25"],
-                                 "BF25": mt["bf25"], "기울기10": mt["slope10"], "점 수": len(p_["m"])})
-        fig.add_vline(x=1.0, line_dash="dot", line_color=COLORS["k"])
-        fig.update_layout(hovermode="closest", legend=dict(orientation="h", y=1.12))
-        with sk1:
-            st.plotly_chart(base_layout(fig, "머니니스 K/S", "내재변동성 (%)", height=360))
-            st.caption("만기별 시장 IV 관측점입니다.")
-        mdf = pd.DataFrame(metrics_rows)
-        fig = go.Figure()
-        fig.add_trace(go.Scatter(x=mdf["남은 일수"], y=mdf["ATM"] * 100, mode="lines+markers", name="ATM IV (%)",
-                                 line=dict(color=COLORS["bs"], width=2)))
-        fig.add_trace(go.Scatter(x=mdf["남은 일수"], y=mdf["RR25"] * 100, mode="lines+markers", name="25Δ 리스크리버설 (%p)",
-                                 line=dict(color=COLORS["anti"], width=2, dash="dash"), yaxis="y2"))
-        fig.update_layout(yaxis2=dict(title="리스크리버설 (%p)", overlaying="y", side="right", showgrid=False),
-                          hovermode="x unified")
-        with sk2:
-            st.plotly_chart(base_layout(fig, "만기까지 일수", "ATM 내재변동성 (%)", height=360))
-            st.caption("만기별 ATM 변동성(기간구조)과 스큐 크기. 리스크리버설이 음수일수록 하락에 대비하는 풋이 비싼 것입니다.")
-        show_m = mdf.copy()
-        show_m["남은 일수"] = show_m["남은 일수"].map(lambda x: f"{x:.1f}")
-        for c_ in ["ATM"]:
-            show_m[c_] = show_m[c_].map(lambda x: "-" if not np.isfinite(x) else f"{x * 100:.2f}%")
-        for c_ in ["RR25", "BF25", "기울기10"]:
-            show_m[c_] = show_m[c_].map(lambda x: "-" if not np.isfinite(x) else f"{x * 100:+.2f}%p")
-        show_m = show_m.rename(columns={"ATM": "ATM IV", "RR25": "25Δ 리스크리버설", "BF25": "25Δ 버터플라이",
-                                        "기울기10": "기울기 (10%당)"})
-        st.dataframe(show_m, hide_index=True)
 
 with tab7:
     render_market_research(stock, st.session_state.get("chain"), r, q, HP)
