@@ -1014,10 +1014,20 @@ if stock:
             vt = stock["vol_table"].copy()
             if vt.empty:
                 st.info("과거 가격을 받지 못해 기간별 변동성을 보여줄 수 없습니다.")
-            prices_by_vol = []
-            for v_ in vt.pop("sigma") if "sigma" in vt else ():
-                prices_by_vol.append(fmt(bs_price(S, K, T, r, v_, q, option)) if not american else "-")
-            vt[f"이 σ로 계산한 BS {'콜' if option == 'call' else '풋'} 가격"] = prices_by_vol
+            if "sigma" in vt:
+                vol_values = pd.to_numeric(vt.pop("sigma"), errors="coerce")
+            elif "연 변동성 σ" in vt:
+                displayed_vol = vt["연 변동성 σ"].astype("string").str.strip().str.rstrip("%")
+                vol_values = pd.to_numeric(displayed_vol, errors="coerce") / 100
+                if not vt.empty:
+                    st.caption("이전에 조회한 표는 표시된 변동성으로 계산합니다. 종목을 다시 조회하면 원래 정밀도를 사용합니다.")
+            else:
+                vol_values = pd.Series(np.nan, index=vt.index, dtype=float)
+            price_column = f"이 σ로 계산한 BS {'콜' if option == 'call' else '풋'} 가격"
+            vt[price_column] = vol_values.map(
+                lambda value: fmt(bs_price(S, K, T, r, value, q, option))
+                if not american and pd.notna(value) and np.isfinite(value) and value >= 0 else "-"
+            )
             st.dataframe(vt, hide_index=True)
             if len(stock["close"]):
                 st.line_chart(stock["close"].rename("종가"), height=220)
