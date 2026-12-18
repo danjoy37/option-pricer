@@ -10,8 +10,12 @@ MODEL_LABELS = ("과거 변동성 BS", "시장 보정 BS", "시장 보정 헤스
 REQUIRED = ["K", "권리", "매수호가", "매도호가"]
 
 
-def evaluate_quotes(quotes, spot, years, rate, yield_rate, sigma, hp, right):
-    """Fit both market models on identical rows and score on untouched strikes."""
+def evaluate_quotes(quotes, spot, years, rate, yield_rate, sigma, hp, right, american=False):
+    """Fit both market models on identical rows and score on untouched strikes.
+
+    american=True면 미국형 호가에서 조기행사 가치(이항나무, vol_surface.de_americanize)를 빼서
+    유럽형 환산 호가로 바꾼 뒤 비교한다. 세 모형이 모두 유럽형이라 이렇게 해야 같은 상품끼리 비교가 된다.
+    """
     if not np.isfinite([spot, years, rate, yield_rate, sigma]).all() or years <= 0 or spot <= 0 or sigma <= 0:
         raise ValueError("기초자산 가격, 잔존기간, 역사적 변동성을 확인하세요.")
     if quotes.empty or not set(REQUIRED).issubset(quotes):
@@ -24,6 +28,16 @@ def evaluate_quotes(quotes, spot, years, rate, yield_rate, sigma, hp, right):
     data["호가 폭"] = data["매도호가"] - data["매수호가"]
     data = data.sort_values(["K", "호가 폭"]).drop_duplicates("K").reset_index(drop=True)
     data["중간호가"] = (data["매도호가"] + data["매수호가"]) / 2
+    data["조기행사 가치"] = 0.0
+    if american:
+        from vol_surface import de_americanize
+        eep = np.array([de_americanize(m, spot, k, years, rate, yield_rate, right)[1]
+                        for m, k in zip(data["중간호가"], data["K"])])
+        data["조기행사 가치"] = eep
+        data = data[np.isfinite(eep)].copy()
+        for c in ("매수호가", "매도호가", "중간호가"):
+            data[c] = data[c] - data["조기행사 가치"]
+        data = data[data["매수호가"] > 0].reset_index(drop=True)
     if len(data) < 8:
         raise ValueError("기준 주가 ±20% 안에 유효한 서로 다른 행사가가 8개 이상 필요합니다.")
     held_out = np.arange(len(data)) % 3 == 1
@@ -150,12 +164,16 @@ def show_research(quotes, spot, years, rate, yield_rate, sigma, hp, right, title
         st.info("종목과 만기를 선택해 옵션 호가를 불러오세요.")
         return
 
+    american = st.checkbox("미국형 보정 (조기행사 가치를 뺀 유럽형 환산 호가로 비교)", value=True,
+                           key="research_american",
+                           help="미국 개별주식 옵션은 미국형입니다. 세 모형은 유럽형이라, 조기행사 가치를 빼야 같은 상품끼리 비교됩니다.")
+
     @st.cache_data(show_spinner=False)
-    def calculate(snapshot, s, t, r, q, v, settings, option):
-        return evaluate_quotes(snapshot, s, t, r, q, v, settings, option)
+    def calculate(snapshot, s, t, r, q, v, settings, option, amer):
+        return evaluate_quotes(snapshot, s, t, r, q, v, settings, option, american=amer)
 
     snapshot_key = (
-        title, spot, years, rate, yield_rate, sigma, tuple(sorted(hp.items())), right,
+        title, spot, years, rate, yield_rate, sigma, tuple(sorted(hp.items())), right, american,
         tuple(pd.util.hash_pandas_object(quotes, index=True)),
     )
     if st.button("실증 비교 실행", key="run_market_research"):
@@ -164,14 +182,15 @@ def show_research(quotes, spot, years, rate, yield_rate, sigma, hp, right, title
         return
     try:
         with st.spinner("시장 보정 및 평가 중"):
-            data, metrics, fit_vol = calculate(quotes, spot, years, rate, yield_rate, sigma, hp, right)
+            data, metrics, fit_vol = calculate(quotes, spot, years, rate, yield_rate, sigma, hp, right, american)
     except (ValueError, ArithmeticError, RuntimeError) as exc:
         st.warning(str(exc))
         return
 
     test = data.loc[data["구분"] == "평가"]
     train_count = int((data["구분"] == "보정").sum())
-    st.caption(f"{title} · 보정 {train_count}건 · 평가 {len(test)}건 · 시장 보정 BS 변동성 {fit_vol:.2%}")
+    st.caption(f"{title} · 보정 {train_count}건 · 평가 {len(test)}건 · 시장 보정 BS 변동성 {fit_vol:.2%}"
+               + (f" · 호가에서 뺀 조기행사 가치 최대 {data['조기행사 가치'].max():.4f} USD" if american else ""))
     st.dataframe(pd.DataFrame(metrics).round(3), hide_index=True)
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.62, 0.38],
                         vertical_spacing=0.1)
@@ -190,7 +209,7 @@ def show_research(quotes, spot, years, rate, yield_rate, sigma, hp, right, title
     fig.update_yaxes(title_text="모형 − 시장 (USD)", row=2, col=1)
     fig.update_xaxes(title_text="행사가격 (USD)", row=2, col=1)
     fig.update_layout(height=580, legend=dict(orientation="h", y=1.12))
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig)
     st.caption("두 모형 모두 유럽형으로 계산하므로, 미국형 계약에서는 조기행사의 영향도 가격 차이에 포함될 수 있습니다.")
     st.caption("평가는 같은 시점의 다른 행사가에 한정됩니다. 핑크색 점은 평가 계약의 중간호가이며 세로 막대는 매수·매도호가입니다.")
 

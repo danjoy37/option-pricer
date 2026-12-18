@@ -68,3 +68,21 @@ def test_interpretation_reports_increases_and_coverage_ties():
     assert "1.000 USD (100.0%) 증가" in lines[1]
     assert "2.000 USD (100.0%) 증가" in lines[2]
     assert ", ".join(MODEL_LABELS) in next(line for line in lines if "최고 호가" in line)
+
+
+def test_american_adjustment_lowers_put_quotes():
+    """미국형 보정을 켜면 조기행사 가치만큼 호가가 낮아지고(풋, 금리 > 0) 결과 형식은 그대로다."""
+    import numpy as np
+    import pandas as pd
+    from models import binomial_price
+    from option_research import evaluate_quotes
+    S, T, r = 100.0, 0.25, 0.05
+    Ks = np.arange(82.0, 119.0, 2.0)
+    mids = [binomial_price(S, k, T, r, 0.3, 0.0, "put", steps=800, american=True) for k in Ks]
+    q = pd.DataFrame({"K": Ks, "권리": "put", "매수호가": np.array(mids) - 0.03, "매도호가": np.array(mids) + 0.03})
+    hp = dict(v0=0.09, kappa=2.0, theta=0.09, xi=0.5, rho=-0.5)
+    d0, m0, v0 = evaluate_quotes(q, S, T, r, 0.0, 0.3, hp, "put")
+    d1, m1, v1 = evaluate_quotes(q, S, T, r, 0.0, 0.3, hp, "put", american=True)
+    assert (d1["조기행사 가치"] > 0).any()
+    assert d1["중간호가"].sum() < d0["중간호가"].sum()
+    assert v1 == pytest.approx(0.3, abs=0.01) and v0 > v1        # 보정하면 시장 보정 σ가 진짜 값(0.3)에 가까움

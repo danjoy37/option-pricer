@@ -22,6 +22,9 @@ from market_data import (load_us_static, US_POPULAR, close_on, fetch_deribit_cha
                          load_stock,
                          parse_market_quotes, round_strike, second_thursday)
 from option_research import show_research
+from deep_hedge_view import show_deep_hedge
+from vol_surface import de_americanize, de_americanize_vec
+from vol_surface_view import show_precise_surface
 from strategy_analysis import rank_strategies, scenario_profit
 from models import (
     bs_price, bs_delta,
@@ -417,7 +420,7 @@ def snapshot_iv_points(uploaded, r, q):
     items = [(str(e), frame, spot, (dt.date.fromisoformat(str(e)) - day).days, r, q)
              for e, frame in data.groupby("expiry", sort=True)]
     points = market_surface_points({"kind": "US", "items": items}, None, r, q)
-    return points, f"{symbol} · {day:%Y-%m-%d} · 기준 주가 {spot:,.2f}"
+    return points, f"{symbol} · {day:%Y-%m-%d} · 기준 주가 {spot:,.2f}", items
 
 
 def market_surface_points(ch, stk, r, q):
@@ -802,7 +805,7 @@ def show_strategy():
         fig.add_vline(x=lower, line_dash="dot")
     if upper != lower:
         fig.add_vline(x=upper, line_dash="dot")
-    st.plotly_chart(base_layout(fig, "만기 주가 (USD)", "순손익 (USD/주)"), use_container_width=True)
+    st.plotly_chart(base_layout(fig, "만기 주가 (USD)", "순손익 (USD/주)"))
     st.caption("순손익은 콜·풋의 만기 지급액 합계에서 매수 프리미엄을 뺀 값입니다. 수수료는 제외합니다.")
 
 
@@ -1065,8 +1068,8 @@ if live:
 
     live_ticker()
 
-tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs(["① 가격 비교", "② 수렴 과정", "③ 원리 보기", "④ 그릭 문자", "⑤ 시장가격과 비교",
-                                              "⑥ 변동성 비교", "⑦ 실증 비교"])
+tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs(["① 가격 비교", "② 수렴 과정", "③ 원리 보기", "④ 그릭 문자",
+                                                    "⑤ 시장가격과 비교", "⑥ 변동성 비교", "⑦ 실증 비교", "⑧ 딥 헤징"])
 
 # ===============================================================
 # ① 가격 비교
@@ -1301,7 +1304,8 @@ with tab2:
     st.plotly_chart(base_layout(fig, "단계 수 N", "옵션 가격"))
     st.caption(
         "단계 수가 짝수냐 홀수냐에 따라 값이 위아래로 번갈아 튀면서도, 진폭이 점점 줄어들며 한 값으로 모입니다. "
-        "동전 던지기를 무한히 잘게 쪼갠 극한이 바로 블랙-숄즈입니다."
+        + ("미국형은 닫힌 공식이 없어서, 아주 잘게 쪼갠 나무(N=2000)의 값을 참값 대신 기준으로 씁니다."
+           if american else "동전 던지기를 무한히 잘게 쪼갠 극한이 바로 블랙-숄즈입니다.")
     )
 
     st.divider()
@@ -1739,10 +1743,15 @@ with tab5:
             else:
                 rows_cmp.append({"방법": nm, "이론가": fmt(val), "시장가 − 이론가": f"{mkt - val:+,.{dec}f}",
                                  "차이 (%)": f"{(mkt - val) / val * 100:+.1f}%" if val else "-"})
-        iv = implied_vol(mkt, S, K, T, r, q, option)
+        iv_eu_mkt = implied_vol(mkt, S, K, T, r, q, option)
+        eep_mkt = 0.0
+        if american:   # 미국형: 조기행사 가치를 빼고 역산해야 블랙-숄즈와 같은 단위의 변동성이 된다
+            iv, eep_mkt, _ = de_americanize(mkt, S, K, T, r, q, option, steps=400)
+        else:
+            iv = iv_eu_mkt
         i1, i2, i3 = st.columns(3)
         i1.metric("시장 옵션 가격", fmt(mkt))
-        i2.metric("시장의 내재변동성", "계산 불가" if np.isnan(iv) else f"{iv * 100:.1f}%",
+        i2.metric("시장의 내재변동성" + (" (미국형 보정)" if american else ""), "계산 불가" if np.isnan(iv) else f"{iv * 100:.1f}%",
                   delta=None if np.isnan(iv) else f"입력 σ 대비 {(iv - sigma) * 100:+.1f}%p", delta_color="off")
         i3.metric("입력한 변동성 σ", f"{sigma * 100:.1f}%")
         st.dataframe(pd.DataFrame(rows_cmp), hide_index=True)
@@ -1764,7 +1773,9 @@ with tab5:
                            "시장은 과거보다 **앞으로 덜 움직일 것**이라고 보고 있다는 뜻입니다.")
             st.markdown(f"시장가격을 블랙-숄즈에 거꾸로 넣으면 σ = **{iv * 100:.1f}%** 가 나옵니다. " + verdict)
             if american:
-                st.caption("미국형은 조기행사 가치가 있어 블랙-숄즈 내재변동성은 근사치입니다.")
+                st.caption(f"미국형이라 시장가격에서 조기행사 가치 {eep_mkt:,.4f}(이항나무로 계산)를 빼고 역산했습니다. "
+                           + (f"유럽형 공식으로 바로 풀면 {iv_eu_mkt * 100:.2f}%로 {(iv_eu_mkt - iv) * 100:+.2f}%p 높게 나옵니다."
+                              if np.isfinite(iv_eu_mkt) else ""))
         with st.expander("이론가와 시장가가 다른 이유"):
             st.markdown(
                 "- **변동성 가정**: 모형은 과거 변동성을 쓰지만, 시장은 앞으로의 변동성을 예상해서 가격을 매깁니다. 차이의 대부분은 여기서 나옵니다.\n"
@@ -1814,6 +1825,21 @@ with tab5:
     elif american and manual:
         st.info("스마일 비교는 유럽형 기준입니다. 사이드바에서 유럽형을 고르세요.")
     else:
+        amer_fix = bool(chain_ok and not manual and src["kind"] == "US" and not index_loaded()) and st.toggle(
+            "미국형 보정 IV (조기행사 가치를 빼고 역산)", value=True, key="smile_amer",
+            help="미국 개별주식 옵션은 미국형이라 가격에 조기행사 가치가 들어 있습니다. 끄면 유럽형 공식으로 바로 역산합니다.")
+        if amer_fix:
+            _pr = sdata["시장가격"].to_numpy(float)
+            eeps = de_americanize_vec(np.where(_pr > 0, _pr, np.nan), S_s, sdata["K"].to_numpy(float), T_s, r_s, q_s,
+                                      sdata["권리"].to_numpy())[1]
+            sdata["조기행사"] = np.nan_to_num(np.asarray(eeps, float))
+            sdata["유럽형IV"] = [implied_vol(p_, S_s, k_, T_s, r_s, q_s, o_) if (p_ == p_ and p_ > 0) else np.nan
+                               for p_, k_, o_ in zip(sdata["시장가격"], sdata["K"], sdata["권리"])]
+            for c_ in ("시장가격", "매수", "매도"):
+                sdata[c_] = sdata[c_] - sdata["조기행사"]        # 유럽형 환산 가격
+            st.caption("시장가격·매수·매도에서 조기행사 가치를 뺀 '유럽형 환산 가격'으로 IV를 구하고 헤스톤도 이 가격에 맞춥니다. "
+                       f"이 만기의 조기행사 가치는 최대 {sdata['조기행사'].max():,.4f}입니다.")
+
         def _iv(p, k, o):
             return implied_vol(p, S_s, k, T_s, r_s, q_s, o) if (p == p and p > 0) else np.nan
         sdata["시장IV"] = [_iv(p, k, o) for p, k, o in zip(sdata["시장가격"], sdata["K"], sdata["권리"])]
@@ -1946,6 +1972,9 @@ with tab5:
         })
         if prov:
             tbl[f"{prov} IV"] = sdata["제공IV"].map(pct)
+        if amer_fix:
+            tbl["조기행사 가치"] = sdata["조기행사"].map(lambda x: f"{x:,.4f}")
+            tbl["유럽형 역산 IV (보정 전)"] = sdata["유럽형IV"].map(pct)
         tbl["델타"] = sdata["델타"].map(lambda x: "-" if not np.isfinite(x) else f"{x:+.3f}")
         tbl[f"BS 이론가 (σ={sigma * 100:.1f}%)"] = sdata["BS"].map(lambda x: f"{x:,.4f}")
         tbl["헤스톤 이론가"] = sdata["헤스톤"].map(lambda x: f"{x:,.4f}")
@@ -1997,11 +2026,12 @@ with tab6:
         if um.get("code") == stock["code"] and um.get("errors"):
             st.warning("일부 만기 호가 조회 실패 · " + " / ".join(um["errors"][:3]))
     observations = market_surface_points(chv, stock, r, q) if chain_here else []
+    snapshot_items = []
     observation_label = ("시장 중간호가에서 역산한 IV" if not chain_here or chv["kind"] == "US"
                          else "시장 제공 가격에서 역산한 IV")
     if upload is not None:
         try:
-            observations, snapshot_label = snapshot_iv_points(upload, r, q)
+            observations, snapshot_label, snapshot_items = snapshot_iv_points(upload, r, q)
             observation_label = "CSV 중간호가에서 역산한 IV"
             st.caption(f"CSV 스냅샷 · {snapshot_label}")
             if not observations:
@@ -2070,7 +2100,8 @@ with tab6:
 
     if pts:
         if upload is not None or (chain_here and chv["kind"] == "US"):
-            st.caption("미국 개별주식 옵션 IV는 유럽형 공식으로 역산한 근사치입니다.")
+            st.caption("여기의 IV는 미국형 호가를 유럽형 공식으로 역산한 근사치입니다(배당주 콜·외가격 풋은 조금 높게 나옴). "
+                       "조기행사 가치를 뺀 정확한 IV는 아래 '④ 볼 서피스 정밀 보정'에서 볼 수 있습니다.")
         st.subheader("③ 만기별 시장 IV 비교")
         sk1, sk2 = st.columns(2)
         palette = ["#1e3a8a", "#2563eb", "#0891b2", "#16a34a", "#ca8a04", "#ea580c", "#dc2626", "#9333ea"]
@@ -2154,6 +2185,15 @@ with tab6:
             st.plotly_chart(fig)
 
     st.divider()
+    if upload is not None:
+        surface_items, surface_src = snapshot_items, "· 호가 CSV"
+    elif chain_here and chv["kind"] == "US":
+        surface_items, surface_src = chain_expiry_items(chv, stock, r, q), f"· {stock['code']} Yahoo 호가"
+    else:
+        surface_items, surface_src = [], ""
+    show_precise_surface(surface_items, HP, surface_src)
+
+    st.divider()
     st.subheader("유한차분법으로 푼 옵션 가격 곡면")
     st.markdown(
         "블랙-숄즈 공식을 쓰지 않고, 옵션 가격이 따르는 **편미분방정식**을 주가 × 시간 격자 위에서 직접 풉니다.  \n"
@@ -2179,7 +2219,7 @@ with tab6:
     e4.metric("계산 시간", f"{g['ms']:.1f} ms")
     if meth == "FTCS":
         if fd_N < need_N:
-            st.error(f"**FTCS 불안정**: 안정 조건 λ = Δτ·(σ²M² + r) ≤ 1 인데 지금 λ = {g['lam']:.2f} 입니다. "
+            st.error(f"**FTCS 불안정**: 안정 조건 λ = Δτ·(σ²(S_max/ΔS)² + r) ≤ 1 인데 지금 λ = {g['lam']:.2f} 입니다. "
                      f"시간 칸 수 N을 **{need_N} 이상**으로 늘리거나 BTCS·CN을 쓰세요. "
                      "불안정한 격자의 곡면은 숨깁니다.")
         else:
@@ -2381,6 +2421,9 @@ with tab6:
 
 with tab7:
     render_market_research(stock, st.session_state.get("chain"), r, q, HP)
+
+with tab8:
+    show_deep_hedge(S, K, T, r, q, sigma, option, HP, seed, stock=stock)
 
 st.divider()
 st.caption("가격결정 함수의 단위 테스트는 test_models.py에서 확인할 수 있습니다.")
