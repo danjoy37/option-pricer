@@ -436,3 +436,20 @@ def test_search_options_prefix_autocomplete():
     assert first("btc")[0] == "BTC"
     row = o[o["Label"].str.startswith("TSLA ·")].iloc[0]
     assert row["Market"] == "US" and "테슬라" in row["Label"]
+
+
+def test_load_stock_no_dividend_history_means_zero_yield(monkeypatch):
+    """배당 기록이 비어 있으면(무배당 종목) '미확인'이 아니라 0%로 채운다. 조회 실패만 미확인이다."""
+    monkeypatch.setattr(md, "fetch_prices", lambda c, m: (_fake_history(), "Yahoo"))
+    monkeypatch.setattr(md, "fetch_dividends", lambda c, m: pd.Series(dtype=float))
+    monkeypatch.setattr(md, "fetch_us_risk_free", lambda: (3.9, "20261208"))
+    monkeypatch.setattr(md, "fetch_live_quote", lambda c, m="": {
+        "price": 376.0, "status": "CLOSE", "time": None, "change_pct": 0.1, "source": "fake", "name": "테슬라"})
+    out = md.load_stock("TSLA", "TSLA", "US")
+    assert out["q"] == 0.0 and "무배당" in out["q_source"]
+
+    def fail(c, m):
+        raise RuntimeError("HTTP 429")
+    monkeypatch.setattr(md, "fetch_dividends", fail)
+    out = md.load_stock("TSLA", "TSLA", "US")
+    assert out["q"] is None and any("배당 정보를 못 가져왔습니다" in w for w in out["warnings"])

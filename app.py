@@ -966,7 +966,8 @@ if stock:
         elif stock.get("q") is None:
             m2.caption("시장 입력 미확인 · 계산에는 가정값 사용")
         else:
-            m2.caption(stock.get("q_source") if is_crypto(stock["market"]) else "최근 1년 주당배당금 합계 ÷ 현재가")
+            m2.caption(stock.get("q_source") if (is_crypto(stock["market"]) or "무배당" in str(stock.get("q_source", "")))
+                       else "최근 1년 주당배당금 합계 ÷ 현재가")
 
         m3.metric("모형 금리 r" if is_crypto(stock["market"]) else "무위험이자율 r", f"{r * 100:.2f}%")
         if r_manual:

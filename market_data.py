@@ -469,9 +469,14 @@ def load_stock(code: str, name: str, market: str, ecos_key: str | None = None) -
     else:
         try:
             dividends = fetch_dividends(code, market)
-            out["q"] = (compute_dividend_yield(dividends, out["price"], out["asof"])
-                        if dividends is not None and not dividends.empty else None)
-            out["q_source"] = "Yahoo Finance 배당 기록"
+            if dividends is not None and not dividends.empty:
+                out["q"] = compute_dividend_yield(dividends, out["price"], out["asof"])
+                out["q_source"] = "Yahoo Finance 배당 기록"
+            else:
+                # 조회는 성공했는데 배당 기록이 하나도 없으면 무배당 종목(예: TSLA)으로 보고 0%를 쓴다.
+                # 조회 자체가 실패하면 아래 except에서 '미확인'으로 남겨 직접 입력을 요구한다.
+                out["q"] = 0.0
+                out["q_source"] = "Yahoo Finance 배당 기록 없음 → 무배당(0%)으로 처리"
         except Exception as e:  # noqa: BLE001
             out["q"] = None
             out["warnings"].append(f"배당 정보를 못 가져왔습니다 ({e}). 직접 입력하세요.")
