@@ -1,4 +1,4 @@
-"""⑧ 딥 헤징 화면 (Streamlit). 계산은 deep_hedge.py에 있다."""
+"""'④ 활용 → 딥 헤징' 화면 (Streamlit). 계산은 deep_hedge.py에 있다."""
 from __future__ import annotations
 
 import math

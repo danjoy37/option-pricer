@@ -1,4 +1,4 @@
-"""⑥ 탭의 '볼 서피스 정밀 보정' 화면. 계산은 vol_surface.py에 있다."""
+"""'③ 무엇을 믿나 → 볼 서피스 정밀 보정' 화면. 계산은 vol_surface.py에 있다."""
 from __future__ import annotations
 
 import math
@@ -38,7 +38,7 @@ def _apply_to_sidebar(p):
 
 
 def show_precise_surface(items, hp, source_label=""):
-    st.subheader("④ 볼 서피스 정밀 보정")
+    st.subheader("볼 서피스 정밀 보정")
     st.markdown(
         "위 곡면은 호가마다 **유럽형 공식**으로 거꾸로 푼 IV를 이어 붙인 것입니다. 여기서는 네 단계를 거쳐 "
         "모형 비교에 쓸 수 있는 곡면을 만듭니다.\n"
@@ -50,7 +50,7 @@ def show_precise_surface(items, hp, source_label=""):
         "4. **헤스톤 전체 보정** — 모든 만기의 호가에 헤스톤 파라미터 5개(v₀, κ, θ, ξ, ρ)를 한 번에 맞추고, "
         "행사가 셋 중 하나를 빼고 맞춘 뒤 그 계약으로 채점(홀드아웃)합니다.")
     if not items:
-        st.info("미국 종목의 여러 만기 호가를 불러오거나(위 버튼) 호가 CSV를 올리면 정밀 보정을 할 수 있습니다.")
+        st.info("옆의 '내재변동성 비교' 탭에서 미국 종목의 여러 만기 호가를 불러오거나 호가 CSV를 올리면, 여기서 바로 정밀 보정 결과가 나옵니다.")
         return
     n_exp = len(items)
     c1, c2 = st.columns([2, 1])
@@ -195,7 +195,7 @@ def _show(res, hp_now):
          "지금 사이드바": "-"},
     ]), hide_index=True)
     st.button("이 헤스톤 값을 사이드바에 적용", on_click=_apply_to_sidebar, args=(p,), key="vs_apply",
-              help="적용하면 ①·⑤·⑥·⑦ 탭의 헤스톤 계산이 모두 이 값을 씁니다. 사이드바 범위를 넘는 κ·ξ는 범위 끝값으로 맞춥니다.")
+              help="적용하면 다른 탭의 헤스톤 계산이 모두 이 값을 씁니다. 사이드바 범위를 넘는 κ·ξ는 범위 끝값으로 맞춥니다.")
     if st.session_state.pop("vs_applied", False):
         st.success("사이드바의 헤스톤 값을 바꿨습니다.")
 
