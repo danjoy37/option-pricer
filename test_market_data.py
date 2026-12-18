@@ -453,3 +453,40 @@ def test_load_stock_no_dividend_history_means_zero_yield(monkeypatch):
     monkeypatch.setattr(md, "fetch_dividends", fail)
     out = md.load_stock("TSLA", "TSLA", "US")
     assert out["q"] is None and any("배당 정보를 못 가져왔습니다" in w for w in out["warnings"])
+
+
+def test_retry_recovers_from_temporary_failures(monkeypatch):
+    """일시적인 실패는 다시 시도해서 같은 출처의 값을 받는다."""
+    monkeypatch.setattr(md, "_sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def flaky():
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise RuntimeError("YFRateLimitError: Too Many Requests")
+        return 4.2
+    assert md._retry(flaky) == 4.2 and calls["n"] == 3
+
+
+def test_retry_gives_up_and_raises_last_error(monkeypatch):
+    waits = []
+    monkeypatch.setattr(md, "_sleep", waits.append)
+
+    def always():
+        raise RuntimeError("HTTP 429")
+    with pytest.raises(RuntimeError, match="429"):
+        md._retry(always)
+    assert waits == [1.0, 2.0]                     # 1초, 2초 기다린 뒤 포기
+
+
+def test_retry_on_empty_only_when_asked(monkeypatch):
+    monkeypatch.setattr(md, "_sleep", lambda s: None)
+    seq = iter([pd.Series(dtype=float), pd.Series([1.0])])
+    out = md._retry(lambda: next(seq), empty=lambda x: x.empty)
+    assert len(out) == 1
+    n = {"k": 0}
+
+    def empty_div():
+        n["k"] += 1
+        return pd.Series(dtype=float)
+    assert md._retry(empty_div).empty and n["k"] == 1   # 배당처럼 빈 결과가 정상일 수 있으면 다시 묻지 않음

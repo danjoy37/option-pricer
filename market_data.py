@@ -274,6 +274,42 @@ def _yahoo_symbol(code: str, market: str) -> str:
     return f"{code}.KQ" if "KOSDAQ" in str(market).upper() else f"{code}.KS"
 
 
+# ---------------------------------------------------------------
+# Yahoo 재시도: 출처는 바꾸지 않고, 일시적인 실패(요청 제한·시간 초과·빈 응답)만 다시 시도한다
+# ---------------------------------------------------------------
+RETRY_TRIES = 3          # 처음 1번 + 재시도 2번
+RETRY_WAIT = 1.0         # 1초, 2초 … 로 늘려 가며 기다림
+
+
+def _sleep(sec):
+    import time
+    time.sleep(sec)
+
+
+def _retry(fn, *, empty=None, tries=None, wait=None):
+    """fn()을 최대 tries번 시도. empty(결과)가 참이면 빈 응답으로 보고 다시 시도한다.
+
+    마지막 시도까지 실패하면 마지막 오류를 그대로 올리고, 빈 응답이면 그 결과를 돌려준다
+    (빈 결과를 어떻게 처리할지는 부르는 쪽이 정한다). 값의 출처는 바뀌지 않는다.
+    """
+    tries = RETRY_TRIES if tries is None else tries
+    wait = RETRY_WAIT if wait is None else wait
+    last_err, out = None, None
+    for i in range(tries):
+        try:
+            out = fn()
+            last_err = None
+            if empty is None or not empty(out):
+                return out
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+        if i < tries - 1:
+            _sleep(wait * (2 ** i))
+    if last_err is not None:
+        raise last_err
+    return out
+
+
 def fetch_prices(code: str, market: str, days: int = 400) -> tuple[pd.Series, str]:
     """일별 종가. FinanceDataReader → yfinance 순서로 시도."""
     start = (dt.date.today() - dt.timedelta(days=days)).isoformat()
@@ -295,7 +331,7 @@ def fetch_prices(code: str, market: str, days: int = 400) -> tuple[pd.Series, st
             errors.append(f"FinanceDataReader: {e}")
     try:
         import yfinance as yf
-        df = yf.Ticker(yahoo).history(start=start, auto_adjust=False)
+        df = _retry(lambda: yf.Ticker(yahoo).history(start=start, auto_adjust=False), empty=lambda d: len(d) <= 20)
         if len(df) > 20:
             s = df["Close"].astype(float)
             s.index = s.index.tz_localize(None) if s.index.tz is not None else s.index
@@ -308,13 +344,15 @@ def fetch_prices(code: str, market: str, days: int = 400) -> tuple[pd.Series, st
 
 def fetch_dividends(code: str, market: str) -> pd.Series:
     import yfinance as yf
-    return yf.Ticker(yahoo_us(code) if is_us(market) else _yahoo_symbol(code, market)).dividends
+    sym = yahoo_us(code) if is_us(market) else _yahoo_symbol(code, market)
+    # 빈 목록은 무배당 종목일 수 있으므로 다시 시도하지 않는다(오류만 재시도)
+    return _retry(lambda: yf.Ticker(sym).dividends)
 
 
 def fetch_us_risk_free() -> tuple[float, str]:
     """미국 3개월 국채 금리(%) — Yahoo Finance ^IRX"""
     import yfinance as yf
-    h = yf.Ticker("^IRX").history(period="15d")["Close"].dropna()
+    h = _retry(lambda: yf.Ticker("^IRX").history(period="15d")["Close"].dropna(), empty=lambda x: x.empty)
     if h.empty:
         raise RuntimeError("^IRX 데이터 없음")
     return float(h.iloc[-1]), f"{pd.Timestamp(h.index[-1]):%Y%m%d}"
@@ -388,7 +426,7 @@ def yahoo_us(code: str) -> str:
 def fetch_us_quote_yahoo(ticker: str) -> dict:
     import yfinance as yf
     fi = yf.Ticker(yahoo_us(ticker)).fast_info
-    price = float(fi["last_price"])
+    price = float(_retry(lambda: fi["last_price"], tries=2))
     try:
         prev = fi["previous_close"]
     except Exception:  # noqa: BLE001
@@ -712,7 +750,7 @@ def close_on(close: pd.Series, day: dt.date) -> tuple[float, dt.date]:
 # ---------------------------------------------------------------
 def fetch_us_expiries(code: str) -> list[str]:
     import yfinance as yf
-    exps = list(yf.Ticker(yahoo_us(code)).options)
+    exps = list(_retry(lambda: yf.Ticker(yahoo_us(code)).options))
     if not exps:
         raise RuntimeError(f"{code}: 상장된 옵션이 없거나 Yahoo Finance에서 받지 못했습니다")
     return exps
@@ -753,7 +791,7 @@ def normalize_us_chain(calls: pd.DataFrame, puts: pd.DataFrame, expiry: str) -> 
 
 def fetch_us_chain(code: str, expiry: str) -> pd.DataFrame:
     import yfinance as yf
-    ch = yf.Ticker(yahoo_us(code)).option_chain(expiry)
+    ch = _retry(lambda: yf.Ticker(yahoo_us(code)).option_chain(expiry))
     return normalize_us_chain(ch.calls, ch.puts, expiry)
 
 
@@ -846,7 +884,8 @@ def fetch_crypto_history(cur: str, days: int = 400) -> tuple[pd.Series, str]:
         errors.append(f"Deribit: {e}")
     try:
         import yfinance as yf
-        h = yf.Ticker(f"{cur}-USD").history(period=f"{days}d")["Close"].dropna()
+        h = _retry(lambda: yf.Ticker(f"{cur}-USD").history(period=f"{days}d")["Close"].dropna(),
+                   empty=lambda x: len(x) <= 30)
         h.index = h.index.tz_localize(None) if h.index.tz is not None else h.index
         if len(h) > 30:
             return h.astype(float), "Yahoo Finance"
