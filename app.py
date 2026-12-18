@@ -22,6 +22,7 @@ from market_data import (load_us_static, US_POPULAR, close_on, fetch_deribit_cha
                          load_stock,
                          parse_market_quotes, round_strike, second_thursday)
 from option_research import show_research
+from paper_trading import show_paper_trading
 from deep_hedge_view import show_deep_hedge
 from vol_surface import de_americanize, de_americanize_vec
 from vol_surface_view import show_precise_surface
@@ -809,7 +810,12 @@ def show_strategy():
     st.caption("순손익은 콜·풋의 만기 지급액 합계에서 매수 프리미엄을 뺀 값입니다. 수수료는 제외합니다.")
 
 
-if st.sidebar.radio("분석 화면", ["가격모형 비교", "전략 손익"], key="analysis_screen") == "전략 손익":
+analysis_screen = st.sidebar.radio("분석 화면", ["가격모형 비교", "전략 손익", "20거래일 모의투자"],
+                                   key="analysis_screen")
+if analysis_screen == "20거래일 모의투자":
+    show_paper_trading()
+    st.stop()
+if analysis_screen == "전략 손익":
     strategy_stock = st.session_state.get("stock") or {}
     strategy_chain = st.session_state.get("chain") or {}
     if is_us(strategy_stock.get("market", "")) and strategy_chain.get("kind") == "US":
