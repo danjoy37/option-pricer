@@ -26,7 +26,8 @@ from paper_trading import show_paper_trading
 from deep_hedge_view import show_deep_hedge
 from vol_surface import de_americanize, de_americanize_vec
 from vol_surface_view import show_precise_surface
-from strategy_analysis import rank_strategies, scenario_profit
+from price_diagnosis_view import show_price_diagnosis
+from strategy_analysis import DIRECTION, heston_terminal, rank_strategies, scenario_profit
 from models import (
     bs_price, bs_delta,
     binomial_price, binomial_tree, binomial_convergence, binomial_delta,
@@ -609,6 +610,24 @@ def average_scenario_profit(lower, upper, legs, debit):
     return float(np.sum(np.diff(prices) * (profits[:-1] + profits[1:]) / 2) / (upper - lower))
 
 
+@st.cache_data(show_spinner=False, max_entries=20)
+def cached_strategy_distribution(spot, T, rate, div, otm_key, fallback_key, seed):
+    """그 만기의 외가격 호가에 헤스톤(κ=2, θ=v0)을 맞춘 뒤 위험중립 만기 주가 5만 개를 만든다.
+    호가가 부족하거나 보정이 실패하면 사이드바의 헤스톤 값을 쓴다."""
+    fallback = dict(fallback_key)
+    hp, rmse, used = fallback, float("nan"), "사이드바 헤스톤 값"
+    ks, mids, rights = otm_key
+    if len(ks) >= 5:
+        try:
+            fit, rmse = calibrate_heston(spot, T, rate, div, list(ks), list(mids), list(rights),
+                                         x0=dict(v0=fallback["v0"], xi=0.8, rho=-0.6), fixed={"kappa": 2.0})
+            if np.isfinite(rmse):
+                hp, used = fit, "이 만기의 외가격 호가에 맞춘 헤스톤"
+        except Exception:  # noqa: BLE001
+            pass
+    return heston_terminal(spot, T, rate, div, hp, n_paths=50_000, n_steps=60, seed=seed), hp, float(rmse), used
+
+
 def show_market_strategies(stock, chain):
     spot = float(chain["S0"])
     ticker = stock["code"]
@@ -637,8 +656,29 @@ def show_market_strategies(stock, chain):
                                     key=f"strategy_loss_{ticker}")
     min_volume = right.number_input("계약별 최소 거래량", min_value=0, value=0, step=10)
     target = spot * (1 + move / 100)
-    rows = rank_strategies(quotes, spot, target, min_volume, loss_limit)
-    st.caption(f"만기 주가 가정 ${target:,.2f} · 시나리오 손익 우선, 동률이면 거래량과 호가 폭으로 정렬")
+    years = max((dt.date.fromisoformat(expiry) - today).days, 1) / 365
+    book = quotes[["K", "권리", "매수호가", "매도호가"]].copy()
+    for col in ("K", "매수호가", "매도호가"):
+        book[col] = pd.to_numeric(book[col], errors="coerce")
+    otm = book[(((book["권리"] == "put") & (book["K"] < spot)) | ((book["권리"] == "call") & (book["K"] >= spot)))
+               & book["K"].between(0.8 * spot, 1.2 * spot) & (book["매수호가"] > 0) & (book["매도호가"] >= book["매수호가"])]
+    otm_key = (tuple(otm["K"].astype(float)), tuple(((otm["매수호가"] + otm["매도호가"]) / 2).astype(float)),
+               tuple(otm["권리"]))
+    with st.spinner("만기 주가 분포 계산 중…"):
+        terminal, dist_hp, dist_rmse, dist_src = cached_strategy_distribution(
+            spot, years, r, q, otm_key, HP_KEY, seed)
+    sort_label = st.radio("정렬 기준", ["손실 확률 낮은 순", "최악 5% 평균 손실 작은 순", "가정 주가 손익 큰 순"],
+                          horizontal=True, key=f"strategy_sort_{ticker}",
+                          help="가정 주가 한 점의 손익으로만 고르면 그 가격에서 우연히 이익이 나는 전략이 올라올 수 있어요.")
+    sort_by = {"손실 확률 낮은 순": "loss_prob", "최악 5% 평균 손실 작은 순": "tail", "가정 주가 손익 큰 순": "scenario"}[sort_label]
+    rows = rank_strategies(quotes, spot, target, min_volume, loss_limit, terminal=terminal, sort_by=sort_by)
+    st.caption(f"만기 주가 가정 ${target:,.2f} · 손실 확률과 최악 5% 평균은 {dist_src}"
+               f"(√v0 {np.sqrt(dist_hp['v0']) * 100:.1f}%, ξ {dist_hp['xi']:.2f}, ρ {dist_hp['rho']:+.2f}"
+               + (f", IV RMSE {dist_rmse * 100:.2f}%p" if np.isfinite(dist_rmse) else "")
+               + f")로 만든 위험중립 만기 주가 5만 개 기준이에요. 시장 가격에 담긴 분포라 미래 수익의 예측은 아니에요.")
+    if np.isfinite(dist_rmse) and dist_rmse > 0.02:
+        st.caption("⚠ 이 만기는 헤스톤이 호가를 잘 맞추지 못해(IV 오차 2%p 초과) 손실 확률이 부정확할 수 있어요. "
+                   "만기가 아주 짧으면 흔히 생겨요.")
     if not rows:
         st.info("호가·거래량·최대 손실 조건을 만족하는 후보가 없습니다.")
         return
@@ -650,12 +690,17 @@ def show_market_strategies(stock, chain):
         row["range_average"] = average_scenario_profit(lower, upper, row["legs"], row["debit"])
 
     best = rows[0]
-    st.subheader(f"이 가정에서 손익이 가장 큰 후보 · {best['name']}")
-    if best["scenario"] <= 0:
+    st.subheader(f"{sort_label.replace(' 순', '')} 후보 · {best['name']}")
+    if sort_by == "scenario" and best["scenario"] <= 0:
         st.info("입력한 만기 주가에서 이익이 나는 후보가 없습니다.")
-    point_col, range_col = st.columns(2)
+    if sort_by == "scenario" and move and DIRECTION.get(best["name"], 0) * move < 0:
+        st.warning(f"주가 {'상승' if move > 0 else '하락'}을 가정했는데 반대 방향 전략({best['name']})이 1위예요. "
+                   "그 가격 근처에서만 우연히 이익이 나는 경우이니 손실 확률과 최악 5% 평균을 같이 보세요.")
+    point_col, range_col, prob_col, tail_col = st.columns(4)
     point_col.metric("가정 주가의 만기 손익 (USD/주)", f"${best['scenario']:+,.2f}")
-    range_col.metric(f"가정 주가 ±{range_pct:g}% 평균 손익 (USD/주)", f"${best['range_average']:+,.2f}")
+    range_col.metric(f"±{range_pct:g}% 평균 손익 (USD/주)", f"${best['range_average']:+,.2f}")
+    prob_col.metric("손실 확률", f"{best['loss_prob'] * 100:.1f}%")
+    tail_col.metric("최악 5% 평균 손익 (USD/주)", f"${best['cvar5']:+,.2f}")
     st.caption(f"평균 구간 ${lower:,.2f}~${upper:,.2f} · 구간 안의 가격을 균등하게 가정")
     st.caption(f"기준 · 최대 손실 ${best['debit']:,.2f}/주, 가장 적게 거래된 계약 {best['volume']:,}계약, "
                f"두 계약의 호가 폭 합계 ${best['spread_width']:,.2f}/주")
@@ -706,7 +751,9 @@ def show_market_strategies(stock, chain):
             f"{'매수' if side > 0 else '매도'} {'콜' if kind == 'call' else '풋'} {strike:g} @ ${(ask if side > 0 else bid):.2f}"
             for (kind, strike, side), (bid, ask, _) in zip(row["legs"], row["quotes"])),
          "가정 주가 손익 (USD/주)": f"${row['scenario']:+,.2f}",
-         f"±{range_pct:g}% 평균 손익 (USD/주)": f"${row['range_average']:+,.2f}", "최대 손실액": f"${row['debit']:,.2f}",
+         f"±{range_pct:g}% 평균 손익 (USD/주)": f"${row['range_average']:+,.2f}",
+         "손실 확률": f"{row['loss_prob'] * 100:.1f}%", "최악 5% 평균 손익": f"${row['cvar5']:+,.2f}",
+         "최대 손실액": f"${row['debit']:,.2f}",
          "최대 이익": f"${row['max_gain']:,.2f}" if row["max_gain"] is not None else "상한 없음",
          "손익분기점": " / ".join(f"${value:,.2f}" for value in row["break_even"]),
          "최소 거래량": row["volume"], "호가 폭 합계": f"${row['spread_width']:,.2f}"}
@@ -913,7 +960,7 @@ with st.sidebar:
     if antithetic and n_paths % 2:
         n_paths -= 1
         st.caption(f"대조변수는 두 경로가 한 쌍이므로 실제 경로 수는 {n_paths:,}개입니다.")
-    seed = int(st.number_input("난수 시드", min_value=0, max_value=9999, value=42, step=1))
+    seed = int(st.number_input("난수 시드", min_value=0, max_value=9999, value=2026, step=1))
 
 option = "call" if option_label == "콜" else "put"
 american = style_label == "미국형"
@@ -1076,7 +1123,7 @@ with g1:
     tab1, tab2, tab3, tab4, tab_fd = st.tabs(["가격 비교", "수렴 과정", "원리 보기", "그릭 문자", "유한차분 곡면"])
 with g2:
     st.caption("실제 시장가격은 왜 이론가와 다른가: 시장가격·스마일, 행사가격×만기 가격 곡면, 보정·홀드아웃 오차 분석")
-    tab5, tab_grid, tab7 = st.tabs(["시장가격·스마일", "가격 곡면 (행사가×만기)", "실증 비교"])
+    tab5, tab_grid, tab7, tab_diag = st.tabs(["시장가격·스마일", "가격 곡면 (행사가×만기)", "실증 비교", "가격 진단"])
 with g3:
     st.caption("어떤 가격을 믿어야 하나: 시장 내재변동성과 모형 비교, 미국형 보정·무차익 검사·헤스톤 전체 보정으로 만든 볼 서피스")
     tab6, tab6b = st.tabs(["내재변동성 비교", "볼 서피스 정밀 보정"])
@@ -2206,6 +2253,8 @@ with tab6:
         surface_items, surface_src = [], ""
     with tab6b:
         show_precise_surface(surface_items, HP, surface_src)
+    with tab_diag:
+        show_price_diagnosis(surface_items, sigma, surface_src)
 
     with tab_fd:
         st.subheader("유한차분법으로 푼 옵션 가격 곡면")
